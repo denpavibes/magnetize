@@ -1,0 +1,24 @@
+// .devcontainer/devcontainer.json
+{
+    "name": "magnetize-rust",
+    "build": {
+        "dockerfile": "Dockerfile"
+    },
+    "remoteUser": "vscode",
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "rust-lang.rust-analyzer",
+                "tamasfe.even-better-toml",
+                "saoudrizwan.claude-dev"
+            ],
+            "settings": {
+                "rust-analyzer.check.command": "clippy",
+                "editor.formatOnSave": true
+            }
+        }
+    },
+    "runArgs": [
+        "--network=host"
+    ]
+}
