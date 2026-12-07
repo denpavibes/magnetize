@@ -50,7 +50,8 @@ pub(crate) async fn call(
 }
 
 /// Builds and sends one POST envelope, attaching Basic auth and the cached
-/// session header when available.
+/// session header when available. The session cache is only held for the
+/// brief read to build the header value, never across network I/O.
 async fn post(
     http: &reqwest::Client,
     rpc_url: &str,
@@ -58,15 +59,21 @@ async fn post(
     session: &RwLock<Option<String>>,
     body: &Value,
 ) -> Result<Response> {
-    let cached = session.read().await;
     let mut builder = http.post(rpc_url).json(body);
     if let Some(auth) = auth {
         builder = builder.header(AUTHORIZATION, auth.clone());
     }
-    if let Some(session_id) = cached.as_deref() {
-        if let Ok(value) = HeaderValue::from_str(session_id) {
-            builder = builder.header(SESSION_HEADER, value);
-        }
+    let session_header = session
+        .read()
+        .await
+        .as_deref()
+        .and_then(|session_id| HeaderValue::from_str(session_id).ok())
+        .map(|mut value| {
+            value.set_sensitive(true);
+            value
+        });
+    if let Some(value) = session_header {
+        builder = builder.header(SESSION_HEADER, value);
     }
     builder.send().await.map_err(|err| {
         MagnetizeError::Transmission(format!(

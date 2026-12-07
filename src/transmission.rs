@@ -270,6 +270,8 @@ fn added_hash(reply: &rpc::RpcReply) -> Result<String> {
                 .and_then(|torrent| torrent.get("hashString"))
                 .and_then(Value::as_str)
         })
+        .map(str::trim)
+        .filter(|hash| !hash.is_empty())
         .map(str::to_lowercase)
         .ok_or_else(|| {
             MagnetizeError::Transmission(

@@ -83,10 +83,13 @@ fn map_state(status: i64) -> TransmissionState {
     }
 }
 
-/// Parses the `torrents` array out of a `torrent-get` reply.
+/// Parses the `torrents` array out of a `torrent-get` reply. A reply without
+/// a `"torrents"` array is a protocol violation, not an empty listing.
 pub(crate) fn statuses(arguments: &Value) -> Result<Vec<TorrentStatus>> {
     let Some(Value::Array(items)) = arguments.get("torrents") else {
-        return Ok(Vec::new());
+        return Err(MagnetizeError::Transmission(
+            "torrent-get reply carried no 'torrents' array".into(),
+        ));
     };
     let mut parsed = Vec::with_capacity(items.len());
     for item in items {
@@ -160,7 +163,15 @@ mod tests {
         assert_eq!(parsed[1].id, 1);
         assert_eq!(parsed[1].state, TransmissionState::Stopped);
 
-        let empty = statuses(&json!({})).expect("missing torrents array");
-        assert!(empty.is_empty());
+        let missing = statuses(&json!({}));
+        assert!(matches!(
+            missing,
+            Err(crate::error::MagnetizeError::Transmission(_))
+        ));
+        let non_array = statuses(&json!({ "torrents": "oops" }));
+        assert!(matches!(
+            non_array,
+            Err(crate::error::MagnetizeError::Transmission(_))
+        ));
     }
 }

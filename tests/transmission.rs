@@ -7,7 +7,8 @@
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Value, json};
@@ -697,6 +698,157 @@ async fn from_config_builds_working_client() {
     let debug = format!("{client:?}");
     assert!(!debug.contains("hunter2"), "{debug}");
     assert!(debug.contains("[REDACTED]"), "{debug}");
+}
+
+#[tokio::test]
+async fn slow_in_flight_rpc_does_not_block_session_refresh() {
+    let server = MockServer::start().await;
+
+    // Headerless catch-all: the cold-start 409 handshake.
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(409).insert_header("x-transmission-session-id", SESSION),
+        )
+        .with_priority(50)
+        .mount(&server)
+        .await;
+    // Warm-up method: any `torrent-stop` carrying a session succeeds at once.
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({ "method": "torrent-stop" })))
+        .and(header_exists("x-transmission-session-id"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"result":"success"}"#))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    // Task A: `torrent-get` stalls 600ms server-side while the session rides
+    // along, so its request stays in flight while Task B refreshes.
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({ "method": "torrent-get" })))
+        .and(header("x-transmission-session-id", SESSION))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"result":"success","arguments":{"torrents":[]}}"#)
+                .set_delay(Duration::from_millis(600)),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    // Task B: `torrent-verify` with the stale session gets a 409 refresh...
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({ "method": "torrent-verify" })))
+        .and(header("x-transmission-session-id", SESSION))
+        .respond_with(
+            ResponseTemplate::new(409).insert_header("x-transmission-session-id", "session-fresh"),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    // ...and the retried `torrent-verify` with the fresh session succeeds.
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({ "method": "torrent-verify" })))
+        .and(header("x-transmission-session-id", "session-fresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"result":"success"}"#))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(client(&server));
+    // Warm the session cache: headerless -> 409 -> retry with SESSION.
+    client.stop_torrent(HASH).await.expect("warmup");
+
+    // Task A: a slow in-flight `torrent-get` holding no lock across I/O.
+    let slow = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move { client.list_torrents().await })
+    };
+    // Let Task A's request reach the server before Task B needs the write lock.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Task B must complete its 409 refresh without waiting out Task A's
+    // 600ms stall; pre-fix it blocked on the read guard held across I/O.
+    let started = Instant::now();
+    client
+        .verify_torrent(HASH)
+        .await
+        .expect("refresh during flight");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "409 session refresh waited for the slow in-flight call ({elapsed:?})"
+    );
+    slow.await.expect("join slow task").expect("slow call");
+}
+
+#[tokio::test]
+async fn closed_loopback_port_maps_transport_error() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+
+    let client =
+        TransmissionClient::new(format!("http://127.0.0.1:{port}/transmission/rpc"), "", "")
+            .expect("client");
+    let err = client
+        .list_torrents()
+        .await
+        .expect_err("closed loopback port");
+    assert!(matches!(err, MagnetizeError::Transmission(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn reply_without_string_result_fails() {
+    for body in [r#"{"arguments":{}}"#, r#"{"result":123}"#] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .list_torrents()
+            .await
+            .expect_err("no string result");
+        assert!(matches!(err, MagnetizeError::Transmission(_)), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn add_torrent_rejects_bad_result_and_blank_hash() {
+    for body in [
+        r#"{"result":"invalid or corrupt torrent file","arguments":{}}"#,
+        r#"{"result":"success","arguments":{"torrent-added":{"hashString":""}}}"#,
+        r#"{"result":"success","arguments":{"torrent-added":{"hashString":"   "}}}"#,
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .add_torrent(b"d8:ee", Path::new("/var/magnetize/downloads"))
+            .await
+            .expect_err("bad add reply");
+        assert!(matches!(err, MagnetizeError::Transmission(_)), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn torrent_get_rejects_missing_or_malformed_torrents() {
+    for body in [
+        r#"{"result":"success","arguments":{}}"#,
+        r#"{"result":"success","arguments":{"torrents":"oops"}}"#,
+        r#"{"result":"success","arguments":{"torrents":[{"id":"bad"}]}}"#,
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .list_torrents()
+            .await
+            .expect_err("bad listing");
+        assert!(matches!(err, MagnetizeError::Transmission(_)), "{err:?}");
+    }
 }
 
 /// Kills a spawned `transmission-daemon` child process on drop.
