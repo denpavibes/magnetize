@@ -297,7 +297,7 @@ async fn midstream_disconnect_resumes_via_206() {
         let request = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
         seen.store(request.contains("range: bytes=512-"), Ordering::SeqCst);
         let headers = format!(
-            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 512-{last}\r\ncontent-length: {tail_len}\r\n\r\n"
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 512-{last}/{declared_len}\r\ncontent-length: {tail_len}\r\n\r\n"
         );
         socket
             .write_all(headers.as_bytes())
@@ -744,4 +744,490 @@ async fn available_space_walks_up_ancestors() {
     assert!(space.total_bytes > 0);
     assert!(space.available_bytes > 0);
     assert!(space.available_bytes <= space.total_bytes);
+}
+
+#[tokio::test]
+async fn partial_content_mismatched_range_restarts_once() {
+    let server = MockServer::start().await;
+    let data = content(1024, 121);
+    let last = data.len() - 1;
+    let payload = data.clone();
+    // First (ranged) request answers `206` claiming the range starts at 0
+    // while the .part sits at 100 bytes; the restart must re-request
+    // without Range and receive the full 200 body.
+    Mock::given(method("GET"))
+        .and(path("/mismatch.bin"))
+        .respond_with(move |req: &Request| {
+            if req.headers.get("range").is_some() {
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", format!("bytes 0-{last}/{}", payload.len()))
+                    .set_body_bytes(payload[..100].to_vec())
+            } else {
+                ResponseTemplate::new(200).set_body_bytes(payload.clone())
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/mismatch.bin", server.uri())]);
+    seed_part(&box_, &urls, None, &content(100, 7));
+    let dest = run_job(&downloader(), &urls, &box_, None)
+        .await
+        .expect("mismatched range restarts once");
+
+    assert_eq!(dest, box_.downloads().join("mismatch.bin"));
+    assert_eq!(std::fs::read(&dest).expect("final file"), data);
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 2, "one restart request");
+    assert_eq!(
+        requests[1]
+            .headers
+            .get("range")
+            .and_then(|value| value.to_str().ok()),
+        None,
+        "restart re-requests from zero without Range"
+    );
+}
+
+#[tokio::test]
+async fn partial_content_missing_range_exhausts_restart_budget() {
+    let server = MockServer::start().await;
+    // A 206 with no Content-Range at all is untrustworthy both times: the
+    // first burns the restart budget, the second is fatal.
+    Mock::given(method("GET"))
+        .and(path("/crless.bin"))
+        .respond_with(ResponseTemplate::new(206).set_body_bytes(content(64, 131)))
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/crless.bin", server.uri())]);
+    seed_part(&box_, &urls, None, &content(100, 9));
+    let err = run_job(&downloader(), &urls, &box_, None)
+        .await
+        .expect_err("headerless 206 is fatal after restart");
+    assert!(matches!(err, MagnetizeError::Http(_)), "got {err:?}");
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 2, "restart attempted exactly once");
+}
+
+#[tokio::test]
+async fn range_416_exhausted_restart_budget_fails() {
+    let server = MockServer::start().await;
+    // Persistent 416: the stale .part triggers one restart, and the
+    // range-less follow-up 416 (offset 0, total 20) can neither complete
+    // nor restart again.
+    Mock::given(method("GET"))
+        .and(path("/stuck416.bin"))
+        .respond_with(ResponseTemplate::new(416).insert_header("content-range", "bytes */20"))
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/stuck416.bin", server.uri())]);
+    seed_part(&box_, &urls, None, &content(100, 13));
+    let err = run_job(&downloader(), &urls, &box_, None)
+        .await
+        .expect_err("persistent 416 is fatal");
+    assert!(matches!(err, MagnetizeError::Http(_)), "got {err:?}");
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 2, "restart attempted exactly once");
+}
+
+#[tokio::test]
+async fn redirect_retry_re_requests_original_url() {
+    let server = MockServer::start().await;
+    let data = content(512, 141);
+    let body = data.clone();
+    // Signed-CDN simulation: the redirect target 503s once; the retry must
+    // re-request the *original* URL and follow the (refreshed) redirect.
+    Mock::given(method("GET"))
+        .and(path("/resolve/model.gguf"))
+        .respond_with(ResponseTemplate::new(302).insert_header("location", "/cdn/signed"))
+        .mount(&server)
+        .await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    Mock::given(method("GET"))
+        .and(path("/cdn/signed"))
+        .respond_with(move |_req: &Request| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_bytes(body.clone())
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/resolve/model.gguf?download=true", server.uri())]);
+    let dest = run_job(&downloader(), &urls, &box_, None)
+        .await
+        .expect("retry follows the refreshed redirect");
+    assert_eq!(std::fs::read(&dest).expect("final file"), data);
+
+    let requests = server.received_requests().await.expect("requests");
+    let paths: Vec<String> = requests
+        .iter()
+        .map(|req| req.url.path().to_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/resolve/model.gguf",
+            "/cdn/signed",
+            "/resolve/model.gguf",
+            "/cdn/signed",
+        ],
+        "retry must re-request the original URL, not the CDN target"
+    );
+}
+
+#[tokio::test]
+async fn timeout_and_rate_limit_retry_with_backoff() {
+    let server = MockServer::start().await;
+    let data = content(256, 151);
+    let body = data.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    Mock::given(method("GET"))
+        .and(path("/slow.bin"))
+        .respond_with(
+            move |_req: &Request| match counter.fetch_add(1, Ordering::SeqCst) {
+                0 => ResponseTemplate::new(408),
+                1 => ResponseTemplate::new(429),
+                _ => ResponseTemplate::new(200).set_body_bytes(body.clone()),
+            },
+        )
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/slow.bin", server.uri())]);
+    let dest = run_job(&downloader(), &urls, &box_, None)
+        .await
+        .expect("408/429 retried to success");
+    assert_eq!(std::fs::read(&dest).expect("final file"), data);
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 3, "408, 429, then 200");
+}
+
+#[tokio::test]
+async fn cancellation_during_backoff_sleep() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backoff503.bin"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    // 60 s backoff base delay: the retry sleep can only be escaped via
+    // cancellation.
+    let dl = HttpDownloader::with_retry_delay(0, 3, Duration::from_secs(60)).expect("client");
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/backoff503.bin", server.uri())]);
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_token.cancel();
+    });
+    let (tx, _rx) = mpsc::channel(8);
+    let result = dl
+        .download_job(&urls, box_.staging(), box_.downloads(), None, token, tx)
+        .await;
+    assert!(
+        matches!(result, Err(MagnetizeError::Cancelled)),
+        "expected cancellation during backoff, got {result:?}"
+    );
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1, "cancelled while sleeping, never retried");
+}
+
+#[tokio::test]
+async fn pre_cancelled_token_fails_before_any_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/never.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content(32, 161)))
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/never.bin", server.uri())]);
+    let token = CancellationToken::new();
+    token.cancel();
+    let (tx, _rx) = mpsc::channel(8);
+    let result = downloader()
+        .download_job(&urls, box_.staging(), box_.downloads(), None, token, tx)
+        .await;
+    assert!(
+        matches!(result, Err(MagnetizeError::Cancelled)),
+        "expected cancellation, got {result:?}"
+    );
+
+    let requests = server.received_requests().await.expect("requests");
+    assert!(requests.is_empty(), "no request before cancellation check");
+}
+
+#[tokio::test]
+async fn full_and_dropped_progress_receivers_never_stall() {
+    let server = MockServer::start().await;
+    let data = content(64 * 1024, 171);
+    Mock::given(method("GET"))
+        .and(path("/progress.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone()))
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/progress.bin", server.uri())]);
+
+    // Channel(1) that is never drained: every try_send past the first must
+    // be ignored without blocking or failing the download.
+    let (tx, rx) = mpsc::channel(1);
+    let dest = downloader()
+        .download_job(
+            &urls,
+            box_.staging(),
+            box_.downloads(),
+            None,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .expect("saturated receiver does not stall");
+    assert_eq!(std::fs::read(&dest).expect("final file"), data);
+    drop(rx);
+
+    // Receiver dropped outright: send errors are ignored too.
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let dest = downloader()
+        .download_job(
+            &urls,
+            box_.staging(),
+            box_.downloads(),
+            Some("second.bin"),
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .expect("dropped receiver does not fail");
+    assert_eq!(dest, box_.downloads().join("second.bin"));
+}
+
+#[tokio::test]
+async fn content_disposition_traversal_stripped_or_falls_back() {
+    let server = MockServer::start().await;
+    let escape = content(128, 181);
+    let dots = content(128, 191);
+    Mock::given(method("GET"))
+        .and(path("/upload.bin"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "content-disposition",
+                    "attachment; filename=\"../../escape.bin\"",
+                )
+                .set_body_bytes(escape.clone()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dots.bin"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-disposition", "attachment; filename=\"..\"")
+                .set_body_bytes(dots.clone()),
+        )
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+
+    // Traversal prefix is stripped down to the safe final component.
+    let upload = urls(&[format!("{}/upload.bin", server.uri())]);
+    let dest = run_job(&downloader(), &upload, &box_, None)
+        .await
+        .expect("traversal stripped");
+    assert_eq!(dest, box_.downloads().join("escape.bin"));
+    assert_eq!(std::fs::read(&dest).expect("final file"), escape);
+
+    // A pure `..` survives no sanitization: fall through to the URL basename.
+    let dots_urls = urls(&[format!("{}/dots.bin", server.uri())]);
+    let dest = run_job(&downloader(), &dots_urls, &box_, None)
+        .await
+        .expect("unsafe disposition rejected");
+    assert_eq!(dest, box_.downloads().join("dots.bin"));
+    assert_eq!(std::fs::read(&dest).expect("final file"), dots);
+}
+
+#[tokio::test]
+async fn empty_extended_disposition_falls_back_to_plain() {
+    let server = MockServer::start().await;
+    let data = content(64, 202);
+    Mock::given(method("GET"))
+        .and(path("/fallback.bin"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "content-disposition",
+                    "attachment; filename=\"good.gguf\"; filename*=UTF-8''",
+                )
+                .set_body_bytes(data.clone()),
+        )
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[format!("{}/fallback.bin", server.uri())]);
+    let dest = run_job(&downloader(), &urls, &box_, None)
+        .await
+        .expect("plain filename used");
+    assert_eq!(dest, box_.downloads().join("good.gguf"));
+    assert_eq!(std::fs::read(&dest).expect("final file"), data);
+}
+
+#[tokio::test]
+async fn bundles_without_output_name_use_url_derived_names() {
+    // Exercises `HttpDownloader::new` (default backoff base delay).
+    let dl = HttpDownloader::new(0, 3).expect("http client");
+    let server = MockServer::start().await;
+    let first = content(256, 211);
+    let second = content(512, 223);
+    let root = content(64, 233);
+    Mock::given(method("GET"))
+        .and(path("/a.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/b.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(second.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(root.clone()))
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+
+    // No output name: the bundle takes the first URL's basename.
+    let named = urls(&[
+        &format!("{}/a.bin", server.uri()),
+        &format!("{}/b.bin", server.uri()),
+    ]);
+    let dest = dl
+        .download_job(
+            &named,
+            box_.staging(),
+            box_.downloads(),
+            None,
+            CancellationToken::new(),
+            mpsc::channel(8).0,
+        )
+        .await
+        .expect("named bundle downloads");
+    assert!(dest.is_dir());
+    assert_eq!(dest, box_.downloads().join("a.bin"));
+    assert_eq!(std::fs::read(dest.join("a.bin")).expect("member 1"), first);
+    assert_eq!(std::fs::read(dest.join("b.bin")).expect("member 2"), second);
+
+    // A basename-less first URL (bare host root) falls back to the
+    // hash-prefixed `job-<sha>` bundle name and `file_<i>` member names.
+    let anonymous = urls(&[
+        &format!("{}/", server.uri()),
+        &format!("{}/b.bin", server.uri()),
+    ]);
+    let dest = dl
+        .download_job(
+            &anonymous,
+            box_.staging(),
+            box_.downloads(),
+            None,
+            CancellationToken::new(),
+            mpsc::channel(8).0,
+        )
+        .await
+        .expect("anonymous bundle downloads");
+    assert!(dest.is_dir());
+    let dir_name = dest.file_name().expect("directory name").to_string_lossy();
+    assert!(
+        dir_name.starts_with("job-"),
+        "expected job- prefixed bundle, got {dir_name}"
+    );
+    assert_eq!(
+        std::fs::read(dest.join("file_0.bin")).expect("member 1"),
+        root
+    );
+    assert_eq!(std::fs::read(dest.join("b.bin")).expect("member 2"), second);
+}
+
+#[tokio::test]
+async fn stale_bundle_staging_directory_is_purged() {
+    let server = MockServer::start().await;
+    let first = content(128, 241);
+    let second = content(256, 251);
+    Mock::given(method("GET"))
+        .and(path("/a.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/b.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(second.clone()))
+        .mount(&server)
+        .await;
+
+    // A previously failed run left `.bundle.staging` behind; a plain
+    // `create_dir` would die with AlreadyExists, so finalize must purge it.
+    let box_ = sandbox();
+    let job = urls(&[
+        &format!("{}/a.bin", server.uri()),
+        &format!("{}/b.bin", server.uri()),
+    ]);
+    let root = job_root(&box_, &job, Some("bundle"));
+    let stale = root.join(".bundle.staging");
+    std::fs::create_dir_all(&stale).expect("job root");
+    std::fs::write(stale.join("leftover"), b"stale").expect("stale file");
+
+    let dest = run_job(&downloader(), &job, &box_, Some("bundle"))
+        .await
+        .expect("stale staging purged");
+    assert!(dest.is_dir());
+    assert_eq!(std::fs::read(dest.join("a.bin")).expect("member 1"), first);
+    assert_eq!(std::fs::read(dest.join("b.bin")).expect("member 2"), second);
+    assert!(!root.exists(), "job root cleaned up");
+}
+
+#[test]
+fn available_space_probes_cwd_for_root_relative_paths() {
+    // Popping the head of `/xyz` leaves an empty candidate; the walker must
+    // probe "." instead of failing statvfs("") with ENOENT.
+    let missing = Path::new("/magnetize-qa-nonexistent-dir");
+    assert!(!missing.exists());
+    let space = downloader()
+        .available_space(missing)
+        .expect("empty candidate falls back to cwd");
+    assert!(space.total_bytes > 0);
+    assert!(space.available_bytes <= space.total_bytes);
+}
+
+#[test]
+fn available_space_errors_on_unpoppable_empty_path() {
+    // The empty path has no components left to pop, so the walk-up must
+    // surface the original ENOENT as a typed filesystem error.
+    let err = downloader()
+        .available_space(Path::new(""))
+        .expect_err("no ancestor to probe");
+    assert!(matches!(err, MagnetizeError::Io { .. }), "got {err:?}");
 }

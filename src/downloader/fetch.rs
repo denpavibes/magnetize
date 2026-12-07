@@ -20,7 +20,7 @@ use super::transfer::{
     current_len, header_value, open_partial, parse_content_range, report_progress, retry_or_fail,
     send_request, truncate_partial,
 };
-use crate::domain::DownloadProgress;
+use crate::domain::{DiskSpace, DownloadProgress};
 use crate::error::{MagnetizeError, Result};
 
 /// Result of successfully fetching (or resuming) a single URL.
@@ -70,28 +70,38 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
         let range_total = content_range.and_then(|range| range.total);
         let mut offset = offset;
         let total: Option<u64> = if status == StatusCode::PARTIAL_CONTENT {
-            if let Some(start) = range_start {
-                if start != offset {
-                    if !restart_allowed {
-                        return Err(MagnetizeError::Http(format!(
-                            "Content-Range for '{}' does not start at offset {offset}",
-                            params.url
-                        )));
-                    }
-                    restart_allowed = false;
-                    truncate_partial(params.part_path).await?;
-                    continue;
+            // A 206 must start exactly where the `.part` ends. A missing,
+            // malformed, or mismatched Content-Range consumes the one-shot
+            // restart budget (truncate + retry from zero); once exhausted it
+            // is fatal rather than silently appending.
+            if range_start != Some(offset) {
+                if !restart_allowed {
+                    return Err(MagnetizeError::Http(format!(
+                        "Content-Range for '{}' is missing or does not start at offset {offset}",
+                        params.url
+                    )));
                 }
-            }
-            range_total.or(content_length.map(|len| offset + len))
-        } else if status == StatusCode::OK {
-            if offset > 0 {
+                restart_allowed = false;
                 truncate_partial(params.part_path).await?;
-                offset = 0;
+                continue;
             }
+            range_total.or(content_length.map(|len| offset.saturating_add(len)))
+        } else if status == StatusCode::OK {
+            // Defer the truncation to `open_partial` (which truncates when
+            // the offset is zero) so a stale `.part` survives until the disk
+            // guard below has passed.
+            offset = 0;
             content_length
         } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            if range_total == Some(offset) {
+            if offset > 0 && range_total == Some(offset) {
+                report_progress(
+                    params.progress_tx,
+                    DownloadProgress {
+                        downloaded_bytes: offset,
+                        total_bytes: Some(offset),
+                        speed_bps: 0,
+                    },
+                );
                 return Ok(FetchOutcome {
                     filename: resolve_filename(&headers, &params),
                 });
@@ -123,20 +133,25 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
                 params.url
             )));
         } else {
+            // Unexpected 2xx (e.g. 204): restart from zero so the stream can
+            // never append past a stale offset.
+            offset = 0;
             content_length
         };
 
-        if let Some(remaining) =
-            content_length.or_else(|| total.map(|total| total.saturating_sub(offset)))
-        {
-            let required = remaining.saturating_add(params.min_free_space_bytes);
-            let space = staging::available_space(params.downloads_dir)?;
-            if required > space.available_bytes {
-                return Err(MagnetizeError::InsufficientDiskSpace {
-                    required_bytes: required,
-                    available_bytes: space.available_bytes,
-                });
-            }
+        // Pre-flight disk guard, always enforced — even for chunked responses
+        // with no declared size — so the min-free-space floor cannot be
+        // bypassed. The blocking fs4 probe runs off the async executor.
+        let remaining = content_length
+            .or_else(|| total.map(|total| total.saturating_sub(offset)))
+            .unwrap_or(0);
+        let required = remaining.saturating_add(params.min_free_space_bytes);
+        let space = available_space(params.downloads_dir).await?;
+        if required > space.available_bytes {
+            return Err(MagnetizeError::InsufficientDiskSpace {
+                required_bytes: required,
+                available_bytes: space.available_bytes,
+            });
         }
 
         let filename = resolve_filename(&headers, &params);
@@ -172,6 +187,9 @@ async fn stream_body(
     let mut file = open_partial(params.part_path, offset > 0).await?;
     let mut stream = response.bytes_stream();
     let mut written = offset;
+    // Bytes written during *this* stream session only; the speed report
+    // must not count pre-existing `.part` bytes from earlier resumes.
+    let mut session_written = 0_u64;
     loop {
         let chunk = tokio::select! {
             biased;
@@ -198,9 +216,10 @@ async fn stream_body(
             .await
             .map_err(|err| MagnetizeError::io(params.part_path, err))?;
         written += chunk.len() as u64;
+        session_written += chunk.len() as u64;
         let elapsed = started.elapsed().as_secs_f64();
         let speed_bps = if elapsed > 0.0 {
-            (written as f64 / elapsed) as u64
+            (session_written as f64 / elapsed) as u64
         } else {
             0
         };
@@ -213,6 +232,9 @@ async fn stream_body(
             },
         );
     }
+    file.flush()
+        .await
+        .map_err(|err| MagnetizeError::io(params.part_path, err))?;
     file.sync_all()
         .await
         .map_err(|err| MagnetizeError::io(params.part_path, err))?;
@@ -236,4 +258,19 @@ fn resolve_filename(headers: &HeaderMap, params: &FetchParams<'_>) -> String {
         return name;
     }
     params.fallback_name.to_owned()
+}
+
+/// Offloads the blocking `statvfs` disk probe from the Tokio worker threads
+/// onto the blocking pool.
+async fn available_space(path: &Path) -> Result<DiskSpace> {
+    let target = path.to_path_buf();
+    let probe = target.clone();
+    tokio::task::spawn_blocking(move || staging::available_space(&probe))
+        .await
+        .map_err(|err| {
+            MagnetizeError::io(
+                target,
+                std::io::Error::other(format!("disk-space probe task failed: {err}")),
+            )
+        })?
 }

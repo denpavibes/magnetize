@@ -153,3 +153,32 @@ fn disambiguate(seen: &mut HashMap<String, usize>, index: usize, candidate: Stri
     }
     name
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::disambiguate;
+
+    #[test]
+    fn disambiguate_appends_indices_and_resolves_collisions() {
+        let mut seen = HashMap::new();
+        assert_eq!(
+            disambiguate(&mut seen, 0, "model.gguf".to_owned()),
+            "model.gguf"
+        );
+        assert_eq!(
+            disambiguate(&mut seen, 1, "model.gguf".to_owned()),
+            "model-1.gguf"
+        );
+        // A duplicate whose first generated suffix is itself taken keeps
+        // incrementing until a free name is found.
+        assert_eq!(
+            disambiguate(&mut seen, 1, "model.gguf".to_owned()),
+            "model-2.gguf"
+        );
+        assert_eq!(disambiguate(&mut seen, 2, "noext".to_owned()), "noext");
+        assert_eq!(disambiguate(&mut seen, 3, "noext".to_owned()), "noext-3");
+        assert_eq!(disambiguate(&mut seen, 4, ".hidden".to_owned()), ".hidden");
+    }
+}

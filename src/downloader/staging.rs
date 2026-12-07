@@ -85,7 +85,8 @@ pub(super) fn bundle_name(
 }
 
 /// Queries `statvfs` for the filesystem holding `path`, walking up to the
-/// nearest existing ancestor when `path` does not exist yet.
+/// nearest existing ancestor when `path` does not exist yet. An empty
+/// candidate (e.g. popping the head of a root-relative path) probes `"."`.
 pub(super) fn available_space(path: &Path) -> Result<DiskSpace> {
     let mut candidate = path.to_path_buf();
     loop {
@@ -96,16 +97,23 @@ pub(super) fn available_space(path: &Path) -> Result<DiskSpace> {
                     total_bytes: stats.total_space(),
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && candidate.pop() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !candidate.pop() {
+                    return Err(MagnetizeError::io(path, err));
+                }
+                if candidate.as_os_str().is_empty() {
+                    candidate.push(".");
+                }
+            }
             Err(err) => return Err(MagnetizeError::io(path, err)),
         }
     }
 }
 
 /// Finalizes a completed job: refuses to clobber an existing destination,
-/// renames `<index>.part` files into their resolved filenames (into a staged
-/// bundle directory for multi-URL jobs), atomically moves the payload into
-/// `downloads_dir`, and removes the job's staging root.
+/// moves the payload into `downloads_dir` (a hard-linked single file for
+/// single-URL jobs, a renamed staged bundle directory for multi-URL jobs),
+/// and removes the job's staging root.
 pub(super) async fn finalize(
     job_root: &Path,
     downloads_dir: &Path,
@@ -117,48 +125,149 @@ pub(super) async fn finalize(
         .map_err(|err| MagnetizeError::io(downloads_dir, err))?;
     let dest = match bundle {
         Some(name) => downloads_dir.join(name),
-        None => downloads_dir.join(names.first().map(String::as_str).unwrap_or_default()),
+        None => downloads_dir.join(
+            names
+                .first()
+                .ok_or_else(|| MagnetizeError::InvalidInput("job resolved no filenames".into()))?,
+        ),
     };
     if tokio::fs::symlink_metadata(&dest).await.is_ok() {
-        return Err(MagnetizeError::io(
-            &dest,
-            std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "destination already exists; refusing to overwrite",
-            ),
-        ));
+        return Err(already_exists(&dest));
     }
-    let staged = match bundle {
-        Some(_) => stage_bundle(job_root, names).await?,
-        None => {
-            let part = part_path(job_root, 0);
-            let staged_file = job_root.join(&names[0]);
-            fs::rename(&part, &staged_file)
-                .await
-                .map_err(|err| MagnetizeError::io(&part, err))?;
-            staged_file
+    match bundle {
+        Some(_) => {
+            let staged = stage_bundle(job_root, names).await?;
+            if let Err(err) = fs::rename(&staged, &dest).await {
+                let _ = fs::remove_dir_all(&staged).await;
+                return Err(MagnetizeError::io(&staged, err));
+            }
         }
-    };
-    fs::rename(&staged, &dest)
-        .await
-        .map_err(|err| MagnetizeError::io(&staged, err))?;
+        None => move_part_to_dest(&part_path(job_root, 0), &dest).await?,
+    }
     fs::remove_dir(job_root)
         .await
         .map_err(|err| MagnetizeError::io(job_root, err))?;
     Ok(dest)
 }
 
-/// Renames each `<index>.part` into a fresh hidden staging bundle directory.
+/// Synthesizes the `AlreadyExists` refusal used when a destination exists.
+fn already_exists(path: &Path) -> MagnetizeError {
+    MagnetizeError::io(
+        path,
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists; refusing to overwrite",
+        ),
+    )
+}
+
+/// Moves a completed `.part` file to its destination without clobbering:
+/// `hard_link` fails atomically when `dest` already exists (closing the
+/// POSIX `rename` TOCTOU window), then the `.part` is unlinked. Filesystems
+/// without hard-link support fall back to the pre-checked rename.
+async fn move_part_to_dest(part: &Path, dest: &Path) -> Result<()> {
+    match fs::hard_link(part, dest).await {
+        Ok(()) => fs::remove_file(part)
+            .await
+            .map_err(|err| MagnetizeError::io(part, err)),
+        Err(err) if link_unsupported(&err) => {
+            if tokio::fs::symlink_metadata(dest).await.is_ok() {
+                return Err(already_exists(dest));
+            }
+            fs::rename(part, dest)
+                .await
+                .map_err(|err| MagnetizeError::io(part, err))
+        }
+        Err(err) => Err(MagnetizeError::io(dest, err)),
+    }
+}
+
+/// True when a hard-link failure means the filesystem (or mount boundary)
+/// refuses hard links and the rename fallback must be used instead.
+fn link_unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::CrossesDevices
+    )
+}
+
+/// Renames each `<index>.part` into a fresh hidden staging bundle directory,
+/// purging any stale `.bundle.staging` left by a previously failed run and
+/// rolling the directory back if a member rename fails.
 async fn stage_bundle(job_root: &Path, names: &[String]) -> Result<PathBuf> {
     let staged = job_root.join(".bundle.staging");
-    fs::create_dir(&staged)
-        .await
-        .map_err(|err| MagnetizeError::io(&staged, err))?;
+    match fs::create_dir(&staged).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::remove_dir_all(&staged)
+                .await
+                .map_err(|err| MagnetizeError::io(&staged, err))?;
+            fs::create_dir(&staged)
+                .await
+                .map_err(|err| MagnetizeError::io(&staged, err))?;
+        }
+        Err(err) => return Err(MagnetizeError::io(&staged, err)),
+    }
     for (index, name) in names.iter().enumerate() {
         let part = part_path(job_root, index);
-        fs::rename(&part, staged.join(name))
-            .await
-            .map_err(|err| MagnetizeError::io(&part, err))?;
+        if let Err(err) = fs::rename(&part, staged.join(name)).await {
+            let _ = fs::remove_dir_all(&staged).await;
+            return Err(MagnetizeError::io(&part, err));
+        }
     }
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use tempfile::TempDir;
+
+    use super::{link_unsupported, move_part_to_dest};
+
+    #[test]
+    fn link_fallback_predicate_matches_refusing_filesystems() {
+        for kind in [
+            ErrorKind::Unsupported,
+            ErrorKind::PermissionDenied,
+            ErrorKind::CrossesDevices,
+        ] {
+            assert!(link_unsupported(&std::io::Error::from(kind)), "{kind:?}");
+        }
+        assert!(!link_unsupported(&std::io::Error::from(
+            ErrorKind::NotFound
+        )));
+        assert!(!link_unsupported(&std::io::Error::from(
+            ErrorKind::AlreadyExists
+        )));
+    }
+
+    #[tokio::test]
+    async fn move_part_rejects_existing_destination_atomically() {
+        let dir = TempDir::new().expect("tempdir");
+        let part = dir.path().join("0.part");
+        std::fs::write(&part, b"payload").expect("part");
+        let dest = dir.path().join("final.bin");
+        std::fs::write(&dest, b"sentinel").expect("sentinel");
+
+        let err = move_part_to_dest(&part, &dest)
+            .await
+            .expect_err("clobber rejected");
+        assert!(
+            matches!(
+                &err,
+                crate::error::MagnetizeError::Io { source, .. }
+                    if source.kind() == ErrorKind::AlreadyExists
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&dest).expect("sentinel intact"),
+            b"sentinel".to_vec()
+        );
+        assert!(part.exists(), "part is left in place for cleanup");
+    }
 }

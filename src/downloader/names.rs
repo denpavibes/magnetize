@@ -95,7 +95,8 @@ pub(super) fn url_basename(url: &Url) -> Option<String> {
 ///
 /// Ignores empty trailing `;` segments and prefers RFC 5987 `filename*=`
 /// (case-insensitive `utf-8''` prefix, percent-decoded) over plain
-/// `filename=` when both are present.
+/// `filename=`. A `filename*=` candidate that is empty or fails component
+/// sanitization falls back to the plain `filename=`.
 pub(super) fn content_disposition_filename(header: &str) -> Option<String> {
     let mut plain: Option<String> = None;
     let mut extended: Option<String> = None;
@@ -114,7 +115,18 @@ pub(super) fn content_disposition_filename(header: &str) -> Option<String> {
             extended = Some(decode_extended(value));
         }
     }
-    extended.or(plain).filter(|name| !name.trim().is_empty())
+    usable(extended).or_else(|| usable(plain))
+}
+
+/// Keeps a disposition candidate only when it is non-empty and survives
+/// component sanitization; otherwise it is rejected so the caller can try
+/// the next candidate.
+fn usable(candidate: Option<String>) -> Option<String> {
+    let value = candidate?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    sanitize_component(&value)
 }
 
 /// Strips one layer of surrounding double quotes from a parameter value.
@@ -130,8 +142,11 @@ fn unquote(value: &str) -> String {
 }
 
 /// Decodes an RFC 5987 extended parameter value (`charset'lang'value`),
-/// percent-decoding when the charset is UTF-8 (case-insensitive).
+/// percent-decoding when the charset is UTF-8 (case-insensitive). One layer
+/// of surrounding double quotes is stripped first, as servers sometimes
+/// quote the whole value.
 fn decode_extended(value: &str) -> String {
+    let value = unquote(value);
     match value.split_once('\'') {
         Some((charset, rest)) => {
             let value = rest.split_once('\'').map_or(rest, |(_, tail)| tail);
@@ -202,6 +217,30 @@ mod tests {
         assert_eq!(
             content_disposition_filename("form-data; name=\"field\"").as_deref(),
             None
+        );
+    }
+
+    #[test]
+    fn content_disposition_falls_back_when_extended_unusable() {
+        let empty_extended = "attachment; filename=\"good.gguf\"; filename*=UTF-8''";
+        assert_eq!(
+            content_disposition_filename(empty_extended).as_deref(),
+            Some("good.gguf")
+        );
+        let unsafe_extended = "attachment; filename=\"good.gguf\"; filename*=UTF-8''..";
+        assert_eq!(
+            content_disposition_filename(unsafe_extended).as_deref(),
+            Some("good.gguf")
+        );
+        let quoted_extended = "attachment; filename*=\"UTF-8''model.gguf\"";
+        assert_eq!(
+            content_disposition_filename(quoted_extended).as_deref(),
+            Some("model.gguf")
+        );
+        let traversal = "attachment; filename=\"../../escape.bin\"";
+        assert_eq!(
+            content_disposition_filename(traversal).as_deref(),
+            Some("escape.bin")
         );
     }
 }

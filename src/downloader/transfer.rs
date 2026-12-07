@@ -30,21 +30,34 @@ pub(super) struct ContentRange {
     pub total: Option<u64>,
 }
 
+/// Strictly parses a `Content-Range` header. Accepted forms:
+/// `bytes */<u64>` (the `416` wildcard, yielding `start: None`) and
+/// `bytes <start>-<end>/<u64>|*` with `start <= end`. Anything else —
+/// including malformed numbers or inverted bounds — parses to `None`.
 pub(super) fn parse_content_range(value: &str) -> Option<ContentRange> {
     let (unit, spec) = value.trim().split_once(' ')?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
     let (range, total) = spec.split_once('/')?;
-    let start = range
-        .split_once('-')
-        .and_then(|(start, _)| start.parse().ok());
     let total = if total == "*" {
         None
     } else {
-        total.parse().ok()
+        Some(total.parse().ok()?)
     };
-    Some(ContentRange { start, total })
+    if range == "*" {
+        return Some(ContentRange { start: None, total });
+    }
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    if start > end {
+        return None;
+    }
+    Some(ContentRange {
+        start: Some(start),
+        total,
+    })
 }
 
 /// Sends the GET for the original URL, adding `Range: bytes=<offset>-` only
@@ -111,7 +124,9 @@ pub(super) async fn retry_or_fail(
         return Err(err);
     }
     *attempt += 1;
-    let delay = params.retry_base_delay * 2_u32.saturating_pow(*attempt - 1);
+    let delay = params
+        .retry_base_delay
+        .saturating_mul(2_u32.saturating_pow(*attempt - 1));
     tracing::warn!(
         attempt = *attempt,
         delay_ms = delay.as_millis(),
@@ -129,4 +144,46 @@ pub(super) async fn retry_or_fail(
 /// progress can never block or fail a download.
 pub(super) fn report_progress(tx: &mpsc::Sender<DownloadProgress>, progress: DownloadProgress) {
     let _ = tx.try_send(progress);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_content_range;
+
+    #[test]
+    fn content_range_accepts_only_valid_shapes() {
+        let ranged = parse_content_range("bytes 0-499/500").expect("valid range");
+        assert_eq!(ranged.start, Some(0));
+        assert_eq!(ranged.total, Some(500));
+        let wildcard = parse_content_range("bytes */2048").expect("wildcard total");
+        assert_eq!(wildcard.start, None);
+        assert_eq!(wildcard.total, Some(2048));
+        let unknown_total = parse_content_range("bytes 0-499/*").expect("unknown total");
+        assert_eq!(unknown_total.start, Some(0));
+        assert_eq!(unknown_total.total, None);
+        let point = parse_content_range("bytes 7-7/100").expect("single byte");
+        assert_eq!(point.start, Some(7));
+        assert_eq!(point.total, Some(100));
+    }
+
+    #[test]
+    fn content_range_rejects_malformed_headers() {
+        for bad in [
+            "",
+            "items 0-1/2",
+            "bytes 0-1",
+            "bytes garbage/500",
+            "bytes 0-10/abc",
+            "bytes 10-0/100",
+            "bytes 0-1/2/3",
+            "bytes */x",
+            "bytes 5-1/*",
+            "bytes -5/10",
+        ] {
+            assert!(
+                parse_content_range(bad).is_none(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
 }
