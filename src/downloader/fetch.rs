@@ -1,0 +1,239 @@
+//! Per-URL fetch engine: `Range` resume against `.part` files, status
+//! classification (`206`/`200`/`416`/retryable/4xx), exponential-backoff
+//! retries, pre-flight disk guarding, cooperative cancellation, and progress
+//! reporting while streaming the response body to disk.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap};
+use reqwest::{Client, Response, StatusCode};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use super::names::{content_disposition_filename, sanitize_component, url_basename};
+use super::staging;
+use super::transfer::{
+    current_len, header_value, open_partial, parse_content_range, report_progress, retry_or_fail,
+    send_request, truncate_partial,
+};
+use crate::domain::DownloadProgress;
+use crate::error::{MagnetizeError, Result};
+
+/// Result of successfully fetching (or resuming) a single URL.
+pub(super) struct FetchOutcome {
+    /// Resolved final filename for this URL.
+    pub filename: String,
+}
+
+/// All knobs and context for one [`download_one`] invocation.
+pub(super) struct FetchParams<'a> {
+    pub url: &'a Url,
+    pub part_path: &'a Path,
+    pub downloads_dir: &'a Path,
+    pub explicit_name: Option<&'a str>,
+    pub fallback_name: &'a str,
+    pub min_free_space_bytes: u64,
+    pub retry_attempts: u32,
+    pub retry_base_delay: Duration,
+    pub cancel: &'a CancellationToken,
+    pub progress_tx: &'a mpsc::Sender<DownloadProgress>,
+}
+
+/// Fetches (or resumes) one URL into its `.part` file and returns the
+/// resolved filename.
+pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Result<FetchOutcome> {
+    let started = Instant::now();
+    let mut attempt = 0_u32;
+    let mut restart_allowed = true;
+    loop {
+        let offset = current_len(params.part_path).await?;
+        let response = match send_request(client, &params, offset).await {
+            Ok(Some(response)) => response,
+            Ok(None) => return Err(MagnetizeError::Cancelled),
+            Err(err) => {
+                retry_or_fail(&params, &mut attempt, err).await?;
+                continue;
+            }
+        };
+        let status = response.status();
+        let headers = response.headers().clone();
+        let content_range =
+            header_value(&headers, CONTENT_RANGE).and_then(|raw| parse_content_range(&raw));
+        let content_length =
+            header_value(&headers, CONTENT_LENGTH).and_then(|raw| raw.parse::<u64>().ok());
+
+        let range_start = content_range.as_ref().and_then(|range| range.start);
+        let range_total = content_range.and_then(|range| range.total);
+        let mut offset = offset;
+        let total: Option<u64> = if status == StatusCode::PARTIAL_CONTENT {
+            if let Some(start) = range_start {
+                if start != offset {
+                    if !restart_allowed {
+                        return Err(MagnetizeError::Http(format!(
+                            "Content-Range for '{}' does not start at offset {offset}",
+                            params.url
+                        )));
+                    }
+                    restart_allowed = false;
+                    truncate_partial(params.part_path).await?;
+                    continue;
+                }
+            }
+            range_total.or(content_length.map(|len| offset + len))
+        } else if status == StatusCode::OK {
+            if offset > 0 {
+                truncate_partial(params.part_path).await?;
+                offset = 0;
+            }
+            content_length
+        } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            if range_total == Some(offset) {
+                return Ok(FetchOutcome {
+                    filename: resolve_filename(&headers, &params),
+                });
+            }
+            if restart_allowed {
+                restart_allowed = false;
+                truncate_partial(params.part_path).await?;
+                continue;
+            }
+            return Err(MagnetizeError::Http(format!(
+                "416 Range Not Satisfiable for '{}' with no restart budget",
+                params.url
+            )));
+        } else if status == StatusCode::REQUEST_TIMEOUT
+            || status == StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+        {
+            retry_or_fail(
+                &params,
+                &mut attempt,
+                MagnetizeError::Http(format!("'{}' for '{}'", status.as_u16(), params.url)),
+            )
+            .await?;
+            continue;
+        } else if status.is_client_error() || !status.is_success() {
+            return Err(MagnetizeError::Http(format!(
+                "'{}' for '{}' is not retryable",
+                status.as_u16(),
+                params.url
+            )));
+        } else {
+            content_length
+        };
+
+        if let Some(remaining) =
+            content_length.or_else(|| total.map(|total| total.saturating_sub(offset)))
+        {
+            let required = remaining.saturating_add(params.min_free_space_bytes);
+            let space = staging::available_space(params.downloads_dir)?;
+            if required > space.available_bytes {
+                return Err(MagnetizeError::InsufficientDiskSpace {
+                    required_bytes: required,
+                    available_bytes: space.available_bytes,
+                });
+            }
+        }
+
+        let filename = resolve_filename(&headers, &params);
+        match stream_body(response, &params, offset, total, filename, started).await {
+            Ok(StreamOutcome::Done(outcome)) => return Ok(outcome),
+            Ok(StreamOutcome::Retry(err)) => {
+                retry_or_fail(&params, &mut attempt, err).await?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Outcome of streaming a response body into the `.part` file.
+enum StreamOutcome {
+    /// The resource was fully streamed (and synced) to disk.
+    Done(FetchOutcome),
+    /// The stream broke mid-flight; retry from the flushed `.part` offset.
+    Retry(MagnetizeError),
+}
+
+/// Streams the response body into the `.part` file, reporting progress and
+/// honouring cooperative cancellation. On cancellation the file is flushed
+/// and synced and the `.part` is left intact for a future resume.
+async fn stream_body(
+    response: Response,
+    params: &FetchParams<'_>,
+    offset: u64,
+    total: Option<u64>,
+    filename: String,
+    started: Instant,
+) -> Result<StreamOutcome> {
+    let mut file = open_partial(params.part_path, offset > 0).await?;
+    let mut stream = response.bytes_stream();
+    let mut written = offset;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = params.cancel.cancelled() => {
+                file.flush().await.map_err(|err| MagnetizeError::io(params.part_path, err))?;
+                file.sync_all().await.map_err(|err| MagnetizeError::io(params.part_path, err))?;
+                return Err(MagnetizeError::Cancelled);
+            }
+            next = stream.next() => match next {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(err)) => {
+                    let _ = file.flush().await;
+                    return Ok(StreamOutcome::Retry(MagnetizeError::Http(format!(
+                        "stream read failed after {written} bytes: {err}"
+                    ))));
+                }
+                None => break,
+            },
+        };
+        file.write_all(&chunk)
+            .await
+            .map_err(|err| MagnetizeError::io(params.part_path, err))?;
+        file.flush()
+            .await
+            .map_err(|err| MagnetizeError::io(params.part_path, err))?;
+        written += chunk.len() as u64;
+        let elapsed = started.elapsed().as_secs_f64();
+        let speed_bps = if elapsed > 0.0 {
+            (written as f64 / elapsed) as u64
+        } else {
+            0
+        };
+        report_progress(
+            params.progress_tx,
+            DownloadProgress {
+                downloaded_bytes: written,
+                total_bytes: total,
+                speed_bps,
+            },
+        );
+    }
+    file.sync_all()
+        .await
+        .map_err(|err| MagnetizeError::io(params.part_path, err))?;
+    Ok(StreamOutcome::Done(FetchOutcome { filename }))
+}
+
+/// Resolves the final filename: explicit output name, `Content-Disposition`
+/// (directory-stripped + sanitized), original URL basename, or fallback.
+fn resolve_filename(headers: &HeaderMap, params: &FetchParams<'_>) -> String {
+    if let Some(name) = params.explicit_name {
+        return name.to_owned();
+    }
+    if let Some(raw) = header_value(headers, CONTENT_DISPOSITION) {
+        if let Some(candidate) = content_disposition_filename(&raw) {
+            if let Some(name) = sanitize_component(&candidate) {
+                return name;
+            }
+        }
+    }
+    if let Some(name) = url_basename(params.url) {
+        return name;
+    }
+    params.fallback_name.to_owned()
+}

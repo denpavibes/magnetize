@@ -1,0 +1,155 @@
+//! Resumable, cancellation-aware HTTP downloader for single and multi-URL jobs.
+//!
+//! [`HttpDownloader`] implements [`Downloader`] on top of `reqwest` (rustls):
+//! it validates inputs, stages partial files deterministically as
+//! `<index>.part` inside a SHA-1-keyed job directory, resumes with
+//! `Range: bytes=<offset>-` across `206`/`200`/`416` responses, retries
+//! transient failures with exponential backoff, reports progress over an
+//! mpsc channel, honours cooperative cancellation, and finally moves the
+//! completed file (or multi-URL bundle directory) atomically into
+//! `downloads_dir`.
+
+mod fetch;
+mod names;
+mod staging;
+mod transfer;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::domain::{DiskSpace, DownloadProgress};
+use crate::error::{MagnetizeError, Result};
+use crate::traits::Downloader;
+
+/// Default exponential-backoff base delay between retries.
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+
+/// Bytes-per-megabyte factor for the `min_free_space_mb` pre-flight guard.
+const BYTES_PER_MB: u64 = 1024 * 1024;
+
+/// Downloads jobs over HTTP with `.part` resume, retries, cancellation, and
+/// pre-flight disk-space guarding.
+pub struct HttpDownloader {
+    client: reqwest::Client,
+    min_free_space_bytes: u64,
+    retry_attempts: u32,
+    retry_base_delay: Duration,
+}
+
+impl HttpDownloader {
+    /// Creates a downloader with the default 500 ms retry base delay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MagnetizeError::Http`] if the underlying `reqwest` client
+    /// cannot be initialized.
+    pub fn new(min_free_space_mb: u64, retry_attempts: u32) -> Result<Self> {
+        Self::with_retry_delay(min_free_space_mb, retry_attempts, DEFAULT_RETRY_BASE_DELAY)
+    }
+
+    /// Creates a downloader with an explicit retry base delay (tests shrink
+    /// this to a few milliseconds so retry paths stay fast).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MagnetizeError::Http`] if the underlying `reqwest` client
+    /// cannot be initialized.
+    pub fn with_retry_delay(
+        min_free_space_mb: u64,
+        retry_attempts: u32,
+        retry_base_delay: Duration,
+    ) -> Result<Self> {
+        let client = reqwest::Client::builder().build().map_err(|err| {
+            MagnetizeError::Http(format!("failed to initialize HTTP client: {err}"))
+        })?;
+        Ok(Self {
+            client,
+            min_free_space_bytes: min_free_space_mb.saturating_mul(BYTES_PER_MB),
+            retry_attempts,
+            retry_base_delay,
+        })
+    }
+}
+
+#[async_trait]
+impl Downloader for HttpDownloader {
+    fn available_space(&self, path: &Path) -> Result<DiskSpace> {
+        staging::available_space(path)
+    }
+
+    async fn download_job(
+        &self,
+        urls: &[String],
+        staging_dir: &Path,
+        downloads_dir: &Path,
+        output_name: Option<&str>,
+        cancel: CancellationToken,
+        progress_tx: mpsc::Sender<DownloadProgress>,
+    ) -> Result<PathBuf> {
+        let parsed = staging::validate_urls(urls)?;
+        let output_name = staging::validate_output_name(output_name)?;
+        let job_root = staging::staging_root(staging_dir, &parsed, output_name.as_deref());
+        let multi = parsed.len() > 1;
+        let bundle = if multi {
+            Some(staging::bundle_name(
+                &parsed,
+                output_name.as_deref(),
+                &job_root,
+            )?)
+        } else {
+            None
+        };
+        tokio::fs::create_dir_all(&job_root)
+            .await
+            .map_err(|err| MagnetizeError::io(&job_root, err))?;
+
+        let mut seen = HashMap::new();
+        let mut resolved = Vec::with_capacity(parsed.len());
+        for (index, url) in parsed.iter().enumerate() {
+            let fallback = if multi {
+                format!("file_{index}.bin")
+            } else {
+                names::FALLBACK_FILE.to_owned()
+            };
+            let params = fetch::FetchParams {
+                url,
+                part_path: &staging::part_path(&job_root, index),
+                downloads_dir,
+                explicit_name: if multi { None } else { output_name.as_deref() },
+                fallback_name: &fallback,
+                min_free_space_bytes: self.min_free_space_bytes,
+                retry_attempts: self.retry_attempts,
+                retry_base_delay: self.retry_base_delay,
+                cancel: &cancel,
+                progress_tx: &progress_tx,
+            };
+            let outcome = fetch::download_one(&self.client, params).await?;
+            resolved.push(disambiguate(&mut seen, index, outcome.filename));
+        }
+        staging::finalize(&job_root, downloads_dir, bundle.as_deref(), &resolved).await
+    }
+}
+
+/// Deterministically disambiguates duplicate filenames within one job by
+/// appending the URL index (and further suffixes on pathological collisions).
+fn disambiguate(seen: &mut HashMap<String, usize>, index: usize, candidate: String) -> String {
+    if seen.insert(candidate.clone(), index).is_none() {
+        return candidate;
+    }
+    let (stem, ext) = match candidate.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_owned(), format!(".{ext}")),
+        _ => (candidate.clone(), String::new()),
+    };
+    let mut suffix = index;
+    let mut name = format!("{stem}-{suffix}{ext}");
+    while seen.insert(name.clone(), index).is_some() {
+        suffix += 1;
+        name = format!("{stem}-{suffix}{ext}");
+    }
+    name
+}
