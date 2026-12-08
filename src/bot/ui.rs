@@ -257,4 +257,13 @@ fn status_job_line(job: &JobRecord, torrents: &[TorrentStatus]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::percent;
+
+    #[test]
+    fn percent_clamps_and_handles_zero_total() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(512, 1024), 50);
+        assert_eq!(percent(2000, 1024), 100);
+    }
+}

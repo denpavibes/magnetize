@@ -1,14 +1,18 @@
-use chrono::Utc;
-use uuid::Uuid;
+//! Integration tests for the pure [`magnetize::bot::ui`] rendering layer:
+//! HTML escaping, truncation budgets, human-friendly byte counts, job cards,
+//! status summaries, and notification text — all driven through the public
+//! module API with no network involved.
 
-use super::{
-    MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, escape_html, human_bytes, job_card, percent, queued_text,
-    started_text, status_text, truncate, truncate_escaped,
-};
-use crate::{
+use chrono::Utc;
+use magnetize::{
+    bot::ui::{
+        MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, escape_html, human_bytes, job_card, queued_text,
+        started_text, status_text, truncate, truncate_escaped,
+    },
     domain::{DiskSpace, JobPhase, JobRecord, TorrentStatus, TransmissionState},
     manager::StatusSnapshot,
 };
+use uuid::Uuid;
 
 fn job(phase: JobPhase) -> JobRecord {
     let now = Utc::now();
@@ -101,13 +105,6 @@ fn human_bytes_scales_with_binary_steps() {
     assert_eq!(human_bytes(1536), "1.5 KB");
     assert_eq!(human_bytes(1024 * 1024), "1.0 MB");
     assert_eq!(human_bytes(u64::MAX), "16777216.0 TB");
-}
-
-#[test]
-fn percent_clamps_and_handles_zero_total() {
-    assert_eq!(percent(0, 0), 0);
-    assert_eq!(percent(512, 1024), 50);
-    assert_eq!(percent(2000, 1024), 100);
 }
 
 #[test]

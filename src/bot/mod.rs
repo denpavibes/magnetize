@@ -10,7 +10,7 @@ mod callback;
 mod errors;
 mod keyboard;
 mod parser;
-mod ui;
+pub mod ui;
 mod wire;
 
 pub use callback::CallbackAction;
