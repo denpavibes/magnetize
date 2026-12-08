@@ -4,7 +4,8 @@
 //! monotonic generation plus a `CancellationToken` each), the semaphore
 //! bounding concurrent pipelines, and the persistence policy. Worker
 //! execution lives in [`pipeline`]; pause/resume/delete in [`controls`];
-//! record transitions and run bookkeeping in [`transitions`]. Lock guards
+//! record transitions and run bookkeeping in [`transitions`]; staging and
+//! payload cleanup for deleted jobs in [`cleanup`]. Lock guards
 //! are never held across `.await` points, and `persist` serializes its
 //! snapshot + save so a late worker write cannot resurrect a deleted job.
 
@@ -25,6 +26,7 @@ use crate::{
     traits::{Downloader, Notifier, StateStore, TorrentBuilder, TorrentEngine},
 };
 
+mod cleanup;
 mod controls;
 mod input;
 mod pipeline;

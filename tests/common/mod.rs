@@ -9,14 +9,17 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use chrono::Utc;
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -65,11 +68,19 @@ pub enum Outcome {
     Fail(String),
 }
 
+/// One recorded `cleanup_staging` invocation, for assertions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanupCall {
+    pub urls: Vec<String>,
+    pub output_name: Option<String>,
+}
+
 /// Scripted downloader: pops one `Outcome` per call, repeating the last one
-/// when the script is exhausted.
+/// when the script is exhausted. Records every `cleanup_staging` call.
 pub struct ScriptedDownloader {
     plans: Mutex<Vec<Outcome>>,
     space: Option<DiskSpace>,
+    cleanups: Mutex<Vec<CleanupCall>>,
 }
 
 impl ScriptedDownloader {
@@ -77,7 +88,13 @@ impl ScriptedDownloader {
         Self {
             plans: Mutex::new(plans),
             space,
+            cleanups: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Every `cleanup_staging` invocation recorded so far.
+    pub fn cleanup_calls(&self) -> Vec<CleanupCall> {
+        self.cleanups.lock().unwrap().clone()
     }
 }
 
@@ -129,9 +146,138 @@ impl Downloader for ScriptedDownloader {
         }
     }
 
+    async fn cleanup_staging(
+        &self,
+        urls: &[String],
+        _staging_dir: &Path,
+        output_name: Option<&str>,
+    ) -> Result<()> {
+        self.cleanups.lock().unwrap().push(CleanupCall {
+            urls: urls.to_vec(),
+            output_name: output_name.map(str::to_owned),
+        });
+        Ok(())
+    }
+
     fn available_space(&self, _path: &Path) -> Result<DiskSpace> {
         self.space
             .ok_or_else(|| MagnetizeError::Http("disk probe failed".to_owned()))
+    }
+}
+
+/// Where the raced payload lands during the finalization-race scenarios.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RaceMode {
+    /// One plain file inside `downloads_dir`.
+    File,
+    /// A multi-file bundle directory inside `downloads_dir`.
+    Bundle,
+    /// A payload written *outside* `downloads_dir`, so the pipeline's
+    /// defense-in-depth guard must refuse to remove it.
+    Outside,
+}
+
+/// Downloader for the finalization-race scenarios: the first `download_job`
+/// writes a real payload into (or beside) `downloads_dir`, signals `written`,
+/// then parks until the test releases it — long enough for the job to be
+/// deleted underneath. Later calls write immediately, so a follow-up
+/// `enqueue` for the same name can prove the payload was removed.
+pub struct RaceDownloader {
+    name: String,
+    contents: Vec<u8>,
+    mode: RaceMode,
+    written: mpsc::Sender<()>,
+    release: Arc<Notify>,
+    gated: AtomicBool,
+    cleanups: Mutex<Vec<CleanupCall>>,
+}
+
+impl RaceDownloader {
+    pub fn new(
+        name: &str,
+        contents: Vec<u8>,
+        mode: RaceMode,
+        written: mpsc::Sender<()>,
+        release: Arc<Notify>,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            contents,
+            mode,
+            written,
+            release,
+            gated: AtomicBool::new(false),
+            cleanups: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Every `cleanup_staging` invocation recorded so far.
+    pub fn cleanup_calls(&self) -> Vec<CleanupCall> {
+        self.cleanups.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Downloader for RaceDownloader {
+    async fn download_job(
+        &self,
+        _urls: &[String],
+        _staging_dir: &Path,
+        downloads_dir: &Path,
+        output_name: Option<&str>,
+        _cancel: CancellationToken,
+        _progress_tx: mpsc::Sender<DownloadProgress>,
+    ) -> Result<PathBuf> {
+        let name = output_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.name.clone());
+        let dest = match self.mode {
+            RaceMode::Outside => downloads_dir
+                .parent()
+                .expect("downloads dir has a parent")
+                .join(&name),
+            _ => downloads_dir.join(&name),
+        };
+        match self.mode {
+            RaceMode::Bundle => {
+                std::fs::create_dir_all(&dest).map_err(|err| MagnetizeError::io(&dest, err))?;
+                for member in ["a.bin", "b.bin"] {
+                    std::fs::write(dest.join(member), &self.contents)
+                        .map_err(|err| MagnetizeError::io(&dest, err))?;
+                }
+            }
+            _ => {
+                std::fs::write(&dest, &self.contents)
+                    .map_err(|err| MagnetizeError::io(&dest, err))?;
+            }
+        }
+        // The first invocation parks until the test releases it; later ones
+        // sail through so a follow-up enqueue can re-create the payload.
+        if !self.gated.swap(true, Ordering::SeqCst) {
+            let _ = self.written.send(()).await;
+            self.release.notified().await;
+        }
+        Ok(dest)
+    }
+
+    async fn cleanup_staging(
+        &self,
+        urls: &[String],
+        _staging_dir: &Path,
+        output_name: Option<&str>,
+    ) -> Result<()> {
+        self.cleanups.lock().unwrap().push(CleanupCall {
+            urls: urls.to_vec(),
+            output_name: output_name.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    fn available_space(&self, _path: &Path) -> Result<DiskSpace> {
+        Ok(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        })
     }
 }
 
@@ -416,7 +562,7 @@ impl Notifier for RecordingNotifier {
 pub struct Harness {
     pub dirs: TempDir,
     pub store: Arc<MemStore>,
-    pub downloader: Arc<ScriptedDownloader>,
+    pub downloader: Arc<dyn Downloader>,
     pub builder: Arc<dyn TorrentBuilder>,
     pub engine: Arc<MockEngine>,
     pub notifier: Arc<RecordingNotifier>,
@@ -457,6 +603,28 @@ impl Harness {
         space: Option<DiskSpace>,
         failing_notifier: bool,
     ) -> Self {
+        Self::assemble(
+            max_concurrent,
+            builder,
+            failing_notifier,
+            Arc::new(ScriptedDownloader::new(plans, space)),
+        )
+    }
+
+    /// As [`Harness::build_with_builder`], but accepts any [`Downloader`]
+    /// fake (e.g. the finalization-race downloader) instead of the scripted one.
+    pub fn build_with_downloader(downloader: Arc<dyn Downloader>) -> Self {
+        Self::assemble(2, Arc::new(ScriptedBuilder::ok()), false, downloader)
+    }
+
+    /// Shared wiring: fresh temp dirs, in-memory store, engine, notifier, and
+    /// the [`JobManager`] under test.
+    fn assemble(
+        max_concurrent: usize,
+        builder: Arc<dyn TorrentBuilder>,
+        failing_notifier: bool,
+        downloader: Arc<dyn Downloader>,
+    ) -> Self {
         let dirs = TempDir::new().expect("tempdir");
         let paths = PathsConfig {
             torrents_dir: dirs.path().join("torrents"),
@@ -472,7 +640,6 @@ impl Harness {
             std::fs::create_dir_all(dir).expect("create dir");
         }
         let store = Arc::new(MemStore::default());
-        let downloader = Arc::new(ScriptedDownloader::new(plans, space));
         let engine = Arc::new(MockEngine::default());
         let notifier = Arc::new(if failing_notifier {
             RecordingNotifier::failing()

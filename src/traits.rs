@@ -29,6 +29,16 @@ pub trait Downloader: Send + Sync {
         progress_tx: mpsc::Sender<DownloadProgress>,
     ) -> Result<PathBuf>;
 
+    /// Deterministically removes a job's staging root (its `<index>.part`
+    /// leftovers) using the same staging-key derivation as [`Self::download_job`],
+    /// tolerating a root that is already gone.
+    async fn cleanup_staging(
+        &self,
+        urls: &[String],
+        staging_dir: &Path,
+        output_name: Option<&str>,
+    ) -> Result<()>;
+
     fn available_space(&self, path: &Path) -> Result<DiskSpace>;
 }
 

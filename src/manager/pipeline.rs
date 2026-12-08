@@ -85,7 +85,9 @@ async fn execute(manager: JobManager, job_id: JobId, generation: u64, token: Can
     let _ = consumer.await;
 
     match result {
-        Ok(payload) => hash_and_seed(manager, job_id, generation, payload).await,
+        Ok(payload) => {
+            hash_and_seed(manager, job_id, generation, payload, &job.urls, output_name).await
+        }
         Err(MagnetizeError::Cancelled) => {
             // Deleted jobs stay deleted and resumed jobs keep their new
             // generation; only a still-current worker settles into `Paused`.
@@ -97,6 +99,12 @@ async fn execute(manager: JobManager, job_id: JobId, generation: u64, token: Can
                 if let Err(err) = manager.persist().await {
                     tracing::warn!(%err, job_id = %job_id, "failed to persist paused job");
                 }
+            } else if manager.get_job(job_id).await.is_none() {
+                // Permanently deleted while downloading: `download_job`
+                // already closed its file handles, so this worker owns the
+                // staging cleanup that keeps `.part` files from leaking. A
+                // resumed job (record still present) keeps its parts.
+                manager.cleanup_staging_for(&job.urls, output_name).await;
             }
         }
         Err(err) => fail(manager, job_id, generation, err.to_string()).await,
@@ -105,7 +113,14 @@ async fn execute(manager: JobManager, job_id: JobId, generation: u64, token: Can
 
 /// Hashing + Transmission handoff: build the `.torrent`, add it to the
 /// daemon, verify it, then mark the job `Seeding` and announce it.
-async fn hash_and_seed(manager: JobManager, job_id: JobId, generation: u64, payload: PathBuf) {
+async fn hash_and_seed(
+    manager: JobManager,
+    job_id: JobId,
+    generation: u64,
+    payload: PathBuf,
+    urls: &[String],
+    output_name: Option<&str>,
+) {
     let renamed = payload
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
@@ -113,6 +128,12 @@ async fn hash_and_seed(manager: JobManager, job_id: JobId, generation: u64, payl
         .begin_hashing(job_id, generation, renamed.as_deref())
         .await;
     if began.is_none() {
+        // Deleted (or paused out from under a completed download) right
+        // before hashing: if the record is gone, the finalized payload has
+        // no owner left to seed it.
+        manager
+            .orphan_if_deleted(job_id, &payload, urls, output_name)
+            .await;
         return;
     }
 
@@ -131,9 +152,13 @@ async fn hash_and_seed(manager: JobManager, job_id: JobId, generation: u64, payl
         // unlink the freshly written `.torrent` and bail before
         // `add_torrent`, so neither the daemon nor `torrents_dir` keeps an
         // orphan (a stale `mark_failed` is a no-op — the run entry is gone
-        // or carries a newer generation).
+        // or carries a newer generation). A deleted job also orphaned its
+        // finalized payload in `downloads_dir`.
         if !manager.is_current_run(job_id, generation).await {
             discard_torrent_file(&artifact.torrent_path).await;
+            manager
+                .orphan_if_deleted(job_id, &payload, urls, output_name)
+                .await;
             return Err(MagnetizeError::Cancelled);
         }
         let bytes = tokio::fs::read(&artifact.torrent_path)
@@ -219,7 +244,7 @@ async fn fail(manager: JobManager, job_id: JobId, generation: u64, reason: Strin
 /// The `output_name` the downloader should honor: an explicitly requested
 /// name differs from the deterministic URL-derived fallback. Replaying it on
 /// resume keeps the SHA-1-keyed staging root (and thus `.part` files) stable.
-fn explicit_output_name(job: &JobRecord) -> Option<&str> {
+pub(super) fn explicit_output_name(job: &JobRecord) -> Option<&str> {
     let derived = super::input::derive_name(&job.urls, job.id);
     (job.name != derived).then_some(job.name.as_str())
 }

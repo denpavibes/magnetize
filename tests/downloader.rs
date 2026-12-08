@@ -1231,3 +1231,72 @@ fn available_space_errors_on_unpoppable_empty_path() {
         .expect_err("no ancestor to probe");
     assert!(matches!(err, MagnetizeError::Io { .. }), "got {err:?}");
 }
+
+#[tokio::test]
+async fn cleanup_staging_removes_only_the_jobs_root_and_is_idempotent() {
+    let server = MockServer::start().await;
+    let data = content(4 * 1024 * 1024, 91);
+    let last = data.len() - 1;
+    Mock::given(method("GET"))
+        .and(path("/big.bin"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-range", format!("bytes 0-{last}/{}", data.len()))
+                .set_body_bytes(data),
+        )
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let target = urls(&[format!("{}/big.bin", server.uri())]);
+
+    // Cancel right after the first progress event lands: `0.part` must
+    // survive in staging so a resume can continue from the byte offset.
+    let token = CancellationToken::new();
+    let monitor_token = token.clone();
+    let (tx, mut rx) = mpsc::channel(8);
+    let monitor = tokio::spawn(async move {
+        if rx.recv().await.is_some() {
+            monitor_token.cancel();
+        }
+    });
+    let result = downloader()
+        .download_job(&target, box_.staging(), box_.downloads(), None, token, tx)
+        .await;
+    monitor.abort();
+    assert!(
+        matches!(result, Err(MagnetizeError::Cancelled)),
+        "expected cancellation, got {result:?}"
+    );
+    let root = job_root(&box_, &target, None);
+    assert!(
+        root.join("0.part").exists(),
+        "cancelled part kept in staging"
+    );
+
+    // A sibling job's staging root must be left completely alone.
+    let sibling = urls(&[format!("{}/sibling.bin", server.uri())]);
+    let sibling_root = seed_part(&box_, &sibling, None, b"sibling part");
+
+    let dl = downloader();
+    dl.cleanup_staging(&target, box_.staging(), None)
+        .await
+        .expect("cleanup removes the job root");
+    assert!(!root.exists(), "the cancelled job's root is gone");
+    assert!(
+        sibling_root.join("0.part").exists(),
+        "sibling job untouched"
+    );
+
+    // Idempotent: a second cleanup over an already-removed root is a no-op.
+    dl.cleanup_staging(&target, box_.staging(), None)
+        .await
+        .expect("second cleanup is idempotent");
+
+    // Invalid input still surfaces as a typed error.
+    let err = dl
+        .cleanup_staging(&[], box_.staging(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MagnetizeError::InvalidInput(_)), "{err:?}");
+}

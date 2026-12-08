@@ -104,6 +104,21 @@ impl JobManager {
             }
             record
         };
+        // A pre-seeding job (no info hash yet) has no torrent to keep: once
+        // the record is gone, its staged `.part` files are pure garbage.
+        // Jobs whose worker already unwound (`Paused`, `Failed`, or `Queued`
+        // before its worker started) need the cleanup here; an actively
+        // running worker (`Downloading`/`Hashing`) cleans up itself after
+        // cancellation, closing the finalization race in `pipeline`.
+        if record.info_hash.is_none()
+            && matches!(
+                record.phase,
+                JobPhase::Paused | JobPhase::Failed | JobPhase::Queued
+            )
+        {
+            let output_name = super::pipeline::explicit_output_name(&record);
+            self.cleanup_staging_for(&record.urls, output_name).await;
+        }
         if let Some(hash) = record.info_hash.as_deref() {
             if let Err(err) = self.engine.remove_torrent(hash, delete_local_data).await {
                 self.table.write().await.jobs.insert(job_id, record);

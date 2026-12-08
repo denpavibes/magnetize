@@ -6,7 +6,10 @@
 mod common;
 
 use async_trait::async_trait;
-use common::{Harness, Outcome, ScriptedBuilder, record, torrent_status, wait_phase};
+use common::{
+    CleanupCall, Harness, Outcome, RaceDownloader, RaceMode, ScriptedBuilder, ScriptedDownloader,
+    record, torrent_status, wait_phase,
+};
 use magnetize::{
     domain::{JobPhase, Notification, TorrentArtifact},
     error::{MagnetizeError, Result},
@@ -582,4 +585,242 @@ async fn delete_during_torrent_build_unlinks_the_orphan() {
     assert!(!h.engine.calls().iter().any(|call| call == "add"));
     assert!(h.manager.get_job(job.id).await.is_none());
     assert!(h.store.load().await.unwrap().is_empty());
+}
+
+// ---- Phase 7: pre-seeding cancel cleanup & finalization race ----
+
+#[tokio::test]
+async fn pause_preserves_staging_so_resume_can_replay_parts() {
+    let dl = Arc::new(ScriptedDownloader::new(vec![Outcome::CancelGate], None));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h
+        .manager
+        .enqueue(vec![url("resumable")], None)
+        .await
+        .unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+
+    h.manager.pause(job.id).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Paused).await;
+    // Let the unwinding worker settle: a pause must never clean staging,
+    // so the `.part` files survive for a byte-offset resume.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(dl.cleanup_calls().is_empty(), "pause kept the .part files");
+}
+
+#[tokio::test]
+async fn deleting_a_paused_preseeding_job_cleans_staging() {
+    let dl = Arc::new(ScriptedDownloader::new(vec![Outcome::CancelGate], None));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h.manager.enqueue(vec![url("staged")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    h.manager.pause(job.id).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Paused).await;
+
+    h.manager.delete(job.id, false).await.unwrap();
+
+    assert!(h.manager.get_job(job.id).await.is_none());
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("staged")],
+            output_name: None,
+        }],
+        "delete of an idle pre-seeding job cleaned staging"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_failed_preseeding_job_cleans_staging() {
+    let dl = Arc::new(ScriptedDownloader::new(
+        vec![Outcome::Fail("dropped".to_owned())],
+        None,
+    ));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h.manager.enqueue(vec![url("flaky")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Failed).await;
+
+    h.manager.delete(job.id, true).await.unwrap();
+
+    assert!(h.manager.get_job(job.id).await.is_none());
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("flaky")],
+            output_name: None,
+        }],
+        "delete of a failed pre-seeding job cleaned staging"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_downloading_job_cleans_staging_when_the_worker_unwinds() {
+    let dl = Arc::new(ScriptedDownloader::new(vec![Outcome::CancelGate], None));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h.manager.enqueue(vec![url("racing")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+
+    // Delete while the worker is parked: the delete itself must not clean up
+    // (the worker may still hold open handles) — the unwinding worker does.
+    h.manager.delete(job.id, false).await.unwrap();
+    assert!(h.manager.get_job(job.id).await.is_none());
+
+    let mut cleaned = false;
+    for _ in 0..200 {
+        if !dl.cleanup_calls().is_empty() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleaned, "the unwinding worker cleaned staging");
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("racing")],
+            output_name: None,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn finalization_race_single_file_payload_is_removed() {
+    let (written_tx, mut written_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let dl = Arc::new(RaceDownloader::new(
+        "race.bin",
+        vec![7; 32],
+        RaceMode::File,
+        written_tx,
+        release.clone(),
+    ));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h
+        .manager
+        .enqueue(vec![url("race")], Some("race.bin".to_owned()))
+        .await
+        .unwrap();
+
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    written_rx.recv().await.expect("payload written");
+    // Delete while the payload is parked inside `download_job`, i.e. just
+    // before the hashing handoff — the classic finalization race.
+    h.manager.delete(job.id, false).await.unwrap();
+    release.notify_one();
+
+    // The unwinding worker must remove the orphaned payload...
+    let payload = h.downloads_dir().join("race.bin");
+    let mut removed = false;
+    for _ in 0..200 {
+        if !payload.exists() {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(removed, "orphaned payload survived the race");
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("race")],
+            output_name: Some("race.bin".to_owned()),
+        }]
+    );
+
+    // ...so a follow-up enqueue of the same name cannot collide on
+    // finalize with "destination already exists".
+    let again = h
+        .manager
+        .enqueue(vec![url("race")], Some("race.bin".to_owned()))
+        .await
+        .unwrap();
+    let seeded = wait_phase(&h.manager, again.id, JobPhase::Seeding).await;
+    assert!(seeded.info_hash.is_some());
+    assert!(payload.exists(), "re-enqueue re-created the payload");
+}
+
+#[tokio::test]
+async fn finalization_race_bundle_directory_is_removed() {
+    let (written_tx, mut written_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let dl = Arc::new(RaceDownloader::new(
+        "race-bundle",
+        vec![5; 16],
+        RaceMode::Bundle,
+        written_tx,
+        release.clone(),
+    ));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h
+        .manager
+        .enqueue(vec![url("race-bundle")], None)
+        .await
+        .unwrap();
+
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    written_rx.recv().await.expect("bundle written");
+    let bundle = h.downloads_dir().join("race-bundle");
+    assert!(bundle.is_dir(), "bundle directory materialized");
+    assert!(bundle.join("a.bin").exists());
+
+    h.manager.delete(job.id, false).await.unwrap();
+    release.notify_one();
+
+    // A multi-URL payload is a directory: removal must fall back to
+    // `remove_dir_all` after `remove_file` reports `IsADirectory`.
+    let mut removed = false;
+    for _ in 0..200 {
+        if !bundle.exists() {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(removed, "orphaned bundle survived the race");
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("race-bundle")],
+            output_name: None,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn finalization_race_guard_refuses_payload_outside_downloads() {
+    let (written_tx, mut written_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let dl = Arc::new(RaceDownloader::new(
+        "escape.bin",
+        vec![9; 16],
+        RaceMode::Outside,
+        written_tx,
+        release.clone(),
+    ));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h.manager.enqueue(vec![url("escape")], None).await.unwrap();
+
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    written_rx.recv().await.expect("payload written");
+    // The payload lives beside (not inside) `downloads_dir`.
+    let outside = h.dirs.path().join("escape.bin");
+    assert!(outside.exists());
+
+    h.manager.delete(job.id, false).await.unwrap();
+    release.notify_one();
+
+    // Poll for the staging cleanup, which runs *after* the payload guard:
+    // once it lands, the guard branch has definitely been evaluated.
+    let mut cleaned = false;
+    for _ in 0..200 {
+        if !dl.cleanup_calls().is_empty() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleaned, "guard path never reached cleanup_staging");
+    // Defense in depth: a payload outside `downloads_dir` is refused.
+    assert!(outside.exists(), "guard removed a payload it should refuse");
+    assert_eq!(dl.cleanup_calls().len(), 1);
 }

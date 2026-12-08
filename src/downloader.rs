@@ -133,6 +133,43 @@ impl Downloader for HttpDownloader {
         }
         staging::finalize(&job_root, downloads_dir, bundle.as_deref(), &resolved).await
     }
+
+    async fn cleanup_staging(
+        &self,
+        urls: &[String],
+        staging_dir: &Path,
+        output_name: Option<&str>,
+    ) -> Result<()> {
+        // Identical derivation to `download_job`: validated URLs plus the
+        // optional output name hash to the exact staging root the job's
+        // `.part` files live under.
+        let parsed = staging::validate_urls(urls)?;
+        let output_name = staging::validate_output_name(output_name)?;
+        let job_root = staging::staging_root(staging_dir, &parsed, output_name.as_deref());
+        remove_job_root(staging_dir, &job_root).await
+    }
+}
+
+/// Recursively removes a job's staging root, tolerating a root that is
+/// already gone so cleanup is safely idempotent. Defense in depth: the root
+/// must be a strict child of `staging_dir`, so a degenerate computation
+/// could never delete the staging directory itself.
+async fn remove_job_root(staging_dir: &Path, job_root: &Path) -> Result<()> {
+    let strict_child = job_root != staging_dir
+        && job_root.starts_with(staging_dir)
+        && job_root.file_name().is_some();
+    if !strict_child {
+        return Err(MagnetizeError::InvalidInput(format!(
+            "staging root '{}' is not a direct child of '{}'",
+            job_root.display(),
+            staging_dir.display()
+        )));
+    }
+    match tokio::fs::remove_dir_all(job_root).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(MagnetizeError::io(job_root, err)),
+    }
 }
 
 /// Deterministically disambiguates duplicate filenames within one job by
@@ -158,7 +195,8 @@ fn disambiguate(seen: &mut HashMap<String, usize>, index: usize, candidate: Stri
 mod tests {
     use std::collections::HashMap;
 
-    use super::disambiguate;
+    use super::{disambiguate, remove_job_root};
+    use crate::error::MagnetizeError;
 
     #[test]
     fn disambiguate_appends_indices_and_resolves_collisions() {
@@ -180,5 +218,23 @@ mod tests {
         assert_eq!(disambiguate(&mut seen, 2, "noext".to_owned()), "noext");
         assert_eq!(disambiguate(&mut seen, 3, "noext".to_owned()), "noext-3");
         assert_eq!(disambiguate(&mut seen, 4, ".hidden".to_owned()), ".hidden");
+    }
+
+    #[tokio::test]
+    async fn remove_job_root_guards_and_tolerates_missing_roots() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        // The staging directory itself is never a valid removal target.
+        let err = remove_job_root(dir.path(), dir.path()).await.unwrap_err();
+        assert!(matches!(err, MagnetizeError::InvalidInput(_)), "{err:?}");
+        // A missing root is a clean no-op, so cleanup stays idempotent.
+        remove_job_root(dir.path(), &dir.path().join("gone"))
+            .await
+            .expect("missing root tolerated");
+        // A populated root is removed recursively.
+        let root = dir.path().join("job");
+        std::fs::create_dir_all(root.join("nested")).expect("root");
+        std::fs::write(root.join("nested/0.part"), b"x").expect("part");
+        remove_job_root(dir.path(), &root).await.expect("removed");
+        assert!(!root.exists());
     }
 }
