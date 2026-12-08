@@ -1,0 +1,32 @@
+[Unit]
+Description=Magnetize — Telegram bot for VPS-to-BitTorrent downloads
+After=network-online.target transmission-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=magnetize
+# Group-shared with transmission-daemon so seeded files stay writable by both.
+Group=debian-transmission
+UMask=0002
+ExecStart=/usr/local/bin/magnetize --config /etc/magnetize/magnetize.toml
+Restart=on-failure
+RestartSec=5s
+
+# --- Hardening ---------------------------------------------------------
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# The daemon writes state/jobs/torrents here; the config is read-only.
+ReadWritePaths=/var/magnetize
+ReadOnlyPaths=/etc/magnetize
+
+[Install]
+WantedBy=multi-user.target

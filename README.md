@@ -1,0 +1,157 @@
+# Magnetize
+
+A pure-Rust Telegram bot that turns a small VPS into a BitTorrent download
+box: paste direct-download URLs over LTE, the VPS fetches them, mints
+`.torrent` files, and hands them to Transmission for seeding — all driven
+from Telegram.
+
+```text
+Telegram ──▶ BotCore ──▶ JobManager ──▶ HttpDownloader ──▶ V1TorrentBuilder
+ (teloxide)  (whitelist   (semaphore,     (reqwest/rustls,   (pure Rust,
+  long-poll)  + routing)   generations,    resumable .part)    v1 .torrent)
+                            cancel tokens)      │
+                            state.json ◀────────┤
+                                                ▼
+                          Transmission ◀── JSON-RPC (add, verify, seed)
+                                                │
+                            Telegram ◀── notifications (started/ready/failed)
+```
+
+- **`BotCore`** is a pure controller: it whitelists user IDs (unauthorized
+  senders are dropped silently — the bot never leaks its presence) and turns
+  input into `BotResponse`s.
+- **`JobManager`** caps concurrency, tracks run generations so a stale worker
+  can never resurrect a deleted or resumed job, and persists every phase
+  transition to `state.json` (atomic write-and-rename with corrupt-file
+  recovery). On boot, stale `Downloading`/`Hashing` jobs demote to `Paused`.
+- **The downloader** resumes from `.part` files in the staging dir, so a
+  paused job continues where it left off.
+- **The builder** creates v1 `.torrent` files without shelling out, then the
+  engine adds them to Transmission and verifies before seeding.
+
+Everything is wired against traits (`src/traits.rs`), so the whole pipeline
+is testable without network access.
+
+## Directory layout
+
+| Path | Purpose |
+| --- | --- |
+| `/etc/magnetize/magnetize.toml` | Config (read-only at runtime) |
+| `/var/magnetize/downloads` | Final download location (Transmission seeds from here) |
+| `/var/magnetize/staging` | Resume state (`.part` files) while downloading |
+| `/var/magnetize/torrents` | Generated `.torrent` files |
+| `/var/magnetize/state.json` | Persisted job state |
+
+## Bot commands
+
+| Input | Effect |
+| --- | --- |
+| `/add <url>…` (alias `/download`) | Queue one or more URLs; optional `--output NAME` |
+| Paste a bare (multi-line) URL | Same as `/add` |
+| `/status` (alias `/list`) | Disk space, Transmission status, and all jobs |
+| `/start`, `/help` | Command overview |
+| Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · 🗑 delete |
+
+Delete is two-step: 🗑 prompts for **Torrent only**, **Torrent + files**, or
+**Cancel**.
+
+## Configuration
+
+Start from [`config/magnetize.example.toml`](config/magnetize.example.toml)
+and place it at `/etc/magnetize/magnetize.toml`:
+
+```bash
+sudo install -Dm 640 -o root -g magnetize config/magnetize.example.toml \
+    /etc/magnetize/magnetize.toml
+```
+
+Key points:
+
+- `[telegram]` — BotFather token plus the `allowed_user_ids` whitelist
+  (find your ID with @userinfobot).
+- `[transmission] rpc_url` — `http://transmission:9091/transmission/rpc` on
+  the Docker Compose network, `http://127.0.0.1:9091/transmission/rpc` on
+  bare metal.
+- `public_ip` is optional; when omitted it is auto-detected at startup.
+- Both secrets are redacted in `Debug` output and logs.
+
+## Deployment — Docker Compose
+
+```bash
+# 1. Host directories (UID/GID 1000 matches the image and PUID/PGID).
+sudo mkdir -p /var/magnetize/{torrents,downloads,staging,transmission-config}
+sudo mkdir -p /etc/magnetize
+sudo chown -R 1000:1000 /var/magnetize
+
+# 2. Config + secrets.
+sudo cp config/magnetize.example.toml /etc/magnetize/magnetize.toml
+sudo chmod 640 /etc/magnetize/magnetize.toml   # edit token, whitelist, password
+cp .env.example .env                            # set TRANSMISSION_USER/PASS, PUID/PGID
+
+# 3. Bring it up.
+docker compose up -d --build
+```
+
+After the first start, point Transmission at the shared downloads dir: edit
+`/var/magnetize/transmission-config/settings.json` (with the daemon stopped)
+and set `"download-dir": "/var/magnetize/downloads"`, then `docker compose
+up -d`. The WebUI/RPC listens on loopback only — reach it through an SSH
+tunnel:
+
+```bash
+ssh -L 9091:127.0.0.1:9091 <vps>   # then open http://127.0.0.1:9091
+```
+
+Keep `peer_port` in the TOML in sync with the compose `PEERPORT` (51413) and
+your firewall/NAT mapping.
+
+## Deployment — bare metal (Ubuntu + systemd)
+
+```bash
+# 1. Transmission daemon, sharing the downloads dir.
+sudo apt install transmission-daemon
+sudo systemctl stop transmission-daemon
+# /etc/transmission-daemon/settings.json:
+#   "download-dir": "/var/magnetize/downloads",
+#   "rpc-username": "...", "rpc-password": "...", "rpc-enabled": true
+sudo systemctl start transmission-daemon
+
+# 2. User, directories, and the binary.
+sudo useradd --no-create-home --shell /usr/sbin/nologin magnetize
+sudo mkdir -p /var/magnetize/{torrents,downloads,staging}
+sudo chown -R magnetize:debian-transmission /var/magnetize
+cargo build --release --locked
+sudo install -m 755 target/release/magnetize /usr/local/bin/magnetize
+
+# 3. Config and unit.
+sudo cp config/magnetize.example.toml /etc/magnetize/magnetize.toml  # rpc_url 127.0.0.1
+sudo chmod 640 /etc/magnetize/magnetize.toml
+sudo cp deploy/magnetize.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now magnetize
+journalctl -u magnetize -f
+```
+
+The unit runs as `magnetize:debian-transmission` with `UMask=0002` so seeded
+files stay group-writable by both, and is hardened with `ProtectSystem=strict`
+(only `/var/magnetize` is writable; `/etc/magnetize` is read-only).
+
+## Development
+
+Requires the DevContainer (or Rust 1.85+ with `cargo-nextest` and
+`cargo-llvm-cov`).
+
+```bash
+just check   # fmt --check, clippy -D warnings, nextest, ≥85% line coverage
+just test    # nextest only
+just cov     # coverage report
+```
+
+For a live smoke test, point the binary at a dev config and tail logs:
+
+```bash
+RUST_LOG=magnetize=debug ./target/release/magnetize --config ./magnetize.toml
+```
+
+Tests use `wiremock` for HTTP/RPC and `tempfile` for the filesystem — no
+live Transmission or Telegram needed.

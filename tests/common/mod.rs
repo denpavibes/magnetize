@@ -417,7 +417,7 @@ pub struct Harness {
     pub dirs: TempDir,
     pub store: Arc<MemStore>,
     pub downloader: Arc<ScriptedDownloader>,
-    pub builder: Arc<ScriptedBuilder>,
+    pub builder: Arc<dyn TorrentBuilder>,
     pub engine: Arc<MockEngine>,
     pub notifier: Arc<RecordingNotifier>,
     pub manager: JobManager,
@@ -439,6 +439,24 @@ impl Harness {
         space: Option<DiskSpace>,
         failing_notifier: bool,
     ) -> Self {
+        Self::build_with_builder(
+            plans,
+            max_concurrent,
+            Arc::new(builder),
+            space,
+            failing_notifier,
+        )
+    }
+
+    /// As [`Harness::build_with`], but accepts any [`TorrentBuilder`] fake
+    /// (e.g. a gated builder that parks mid-`build`) instead of the scripted one.
+    pub fn build_with_builder(
+        plans: Vec<Outcome>,
+        max_concurrent: usize,
+        builder: Arc<dyn TorrentBuilder>,
+        space: Option<DiskSpace>,
+        failing_notifier: bool,
+    ) -> Self {
         let dirs = TempDir::new().expect("tempdir");
         let paths = PathsConfig {
             torrents_dir: dirs.path().join("torrents"),
@@ -455,7 +473,6 @@ impl Harness {
         }
         let store = Arc::new(MemStore::default());
         let downloader = Arc::new(ScriptedDownloader::new(plans, space));
-        let builder = Arc::new(builder);
         let engine = Arc::new(MockEngine::default());
         let notifier = Arc::new(if failing_notifier {
             RecordingNotifier::failing()

@@ -1,0 +1,15 @@
+# Build outputs and VCS metadata.
+target/
+.git/
+.gitattributes
+
+# DevContainer scaffolding — not needed inside the image.
+.devcontainer/
+
+# Workspace-local notes.
+report.md
+
+# Local secrets; the example stays in the build context for reference.
+.env
+.env.*
+!.env.example

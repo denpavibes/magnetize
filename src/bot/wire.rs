@@ -33,10 +33,6 @@ use super::{
     ui,
 };
 
-/// Escaped-width budget for a job name inside a notification text, so the
-/// rendered message stays within [`ui::MESSAGE_LIMIT`] even before escaping.
-const NOTIFY_NAME_LIMIT: usize = 200;
-
 /// Pushes job lifecycle notifications into every allowed owner's chat.
 #[derive(Clone)]
 pub struct TelegramNotifier {
@@ -70,21 +66,13 @@ impl Notifier for TelegramNotifier {
         // Raw fields are bounded *before* escaping, so the rendered HTML never
         // needs post-hoc truncation (which would slice tags/entities).
         let (text, document) = match notification {
-            Notification::DownloadStarted { name, urls, .. } => (
-                format!(
-                    "⬇️ <b>{}</b>\n{}",
-                    ui::truncate_escaped(&name, NOTIFY_NAME_LIMIT),
-                    urls.iter()
-                        .map(|u| ui::escape_html(u))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ),
-                None,
-            ),
+            Notification::DownloadStarted { name, urls, .. } => {
+                (ui::started_text(&name, &urls), None)
+            }
             Notification::DownloadFailed { name, reason, .. } => (
                 format!(
                     "❌ <b>{}</b> failed:\n{}",
-                    ui::truncate_escaped(&name, NOTIFY_NAME_LIMIT),
+                    ui::truncate_escaped(&name, ui::NOTIFY_NAME_LIMIT),
                     ui::truncate_escaped(&reason, ERROR_SENTENCE_LIMIT)
                 ),
                 None,
@@ -97,7 +85,7 @@ impl Notifier for TelegramNotifier {
             } => (
                 format!(
                     "🧲 <b>{}</b> is ready to seed!\n\n<code>{}</code>",
-                    ui::truncate_escaped(&name, NOTIFY_NAME_LIMIT),
+                    ui::truncate_escaped(&name, ui::NOTIFY_NAME_LIMIT),
                     ui::truncate_escaped(&magnet_link, CAPTION_MAGNET_LIMIT)
                 ),
                 Some(torrent_path),
@@ -205,7 +193,14 @@ async fn handle_message(bot: Bot, core: Arc<BotCore>, msg: Message) -> ResponseR
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
-    let response = core.on_message(user.id.0 as i64, text).await;
+    // Aligned with `handle_callback`: Telegram user ids are `u64`, so the
+    // narrowing conversion is checked rather than cast — an out-of-range id
+    // is dropped silently, just like an unauthorized one. (`BotCore` runs
+    // the whitelist check for messages.)
+    let Ok(user_id) = i64::try_from(user.id.0) else {
+        return Ok(());
+    };
+    let response = core.on_message(user_id, text).await;
     render(&bot, msg.chat.id, response, None).await
 }
 

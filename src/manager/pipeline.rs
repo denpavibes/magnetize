@@ -4,7 +4,7 @@
 //! transition is guarded by the worker's run generation, so a stale worker
 //! (paused, resumed, or deleted underneath it) can never clobber newer state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -127,9 +127,13 @@ async fn hash_and_seed(manager: JobManager, job_id: JobId, generation: u64, payl
                 manager.peer_port,
             )
             .await?;
-        // The job may have been deleted while hashing: bail before adding
-        // the torrent so nothing is orphaned in the daemon.
+        // The job may have been deleted or resumed while the builder ran:
+        // unlink the freshly written `.torrent` and bail before
+        // `add_torrent`, so neither the daemon nor `torrents_dir` keeps an
+        // orphan (a stale `mark_failed` is a no-op — the run entry is gone
+        // or carries a newer generation).
         if !manager.is_current_run(job_id, generation).await {
+            discard_torrent_file(&artifact.torrent_path).await;
             return Err(MagnetizeError::Cancelled);
         }
         let bytes = tokio::fs::read(&artifact.torrent_path)
@@ -177,11 +181,18 @@ async fn orphan_cleanup(manager: &JobManager, hash: &str, artifact: &TorrentArti
     if let Err(err) = manager.engine.remove_torrent(hash, true).await {
         tracing::warn!(%err, %hash, "orphaned torrent removal failed");
     }
-    match tokio::fs::remove_file(&artifact.torrent_path).await {
+    discard_torrent_file(&artifact.torrent_path).await;
+}
+
+/// Best-effort unlink of a `.torrent` whose job is gone (deleted mid-build or
+/// resumed out from under a stale run): tolerates `ErrorKind::NotFound` and
+/// only logs other failures — cleanup must never turn a cancel into an error.
+async fn discard_torrent_file(path: &Path) {
+    match tokio::fs::remove_file(path).await {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => {
-            tracing::warn!(%err, path = %artifact.torrent_path.display(), "orphaned .torrent unlink failed");
+            tracing::warn!(%err, path = %path.display(), "orphaned .torrent unlink failed");
         }
     }
 }

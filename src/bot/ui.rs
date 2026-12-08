@@ -14,8 +14,15 @@ pub const MESSAGE_LIMIT: usize = 4096;
 pub const NAME_LIMIT: usize = 120;
 /// Escaped-width budget for error/reason text.
 pub const ERROR_LIMIT: usize = 300;
+/// Escaped-width budget for a job name inside a lifecycle notification, so
+/// the rendered message stays within [`MESSAGE_LIMIT`] even before escaping.
+pub const NOTIFY_NAME_LIMIT: usize = 200;
+/// Escaped-width budget for a single URL line in [`started_text`].
+pub const NOTIFY_URL_LIMIT: usize = 300;
 /// Head-room kept for the "… and N more job(s)" footer in [`status_text`].
 const FOOTER_RESERVE: usize = 32;
+/// Head-room kept for the "… and N more URL(s)" footer in [`started_text`].
+const NOTIFY_FOOTER_RESERVE: usize = 32;
 
 /// Escapes the three characters Telegram's HTML parse mode requires.
 pub fn escape_html(raw: &str) -> String {
@@ -141,9 +148,35 @@ pub fn job_card(job: &JobRecord, torrent: Option<&TorrentStatus>) -> String {
 pub fn queued_text(job: &JobRecord) -> String {
     format!(
         "✅ Queued <b>{}</b>\n\n{}",
-        escape_html(&job.name),
+        truncate_escaped(&job.name, NAME_LIMIT),
         job_card(job, None)
     )
+}
+
+/// The `DownloadStarted` notification body: a bounded job name followed by
+/// HTML-escaped URL lines, each capped individually and in total so the
+/// rendered message never exceeds [`MESSAGE_LIMIT`]. URLs that no longer fit
+/// are counted in a footer instead of being sliced mid-tag.
+pub fn started_text(name: &str, urls: &[String]) -> String {
+    let mut out = format!("⬇️ <b>{}</b>", truncate_escaped(name, NOTIFY_NAME_LIMIT));
+    let budget = MESSAGE_LIMIT.saturating_sub(NOTIFY_FOOTER_RESERVE);
+    let mut used = out.chars().count();
+    let mut hidden = 0;
+    for url in urls {
+        let line = truncate_escaped(url, NOTIFY_URL_LIMIT);
+        let width = line.chars().count() + 1; // + newline separator
+        if used + width > budget {
+            hidden += 1;
+            continue;
+        }
+        out.push('\n');
+        out.push_str(&line);
+        used += width;
+    }
+    if hidden > 0 {
+        out.push_str(&format!("\n… and {hidden} more URL(s)"));
+    }
+    out
 }
 
 /// The `/status` + `/list` summary: disk, Transmission reachability, and one

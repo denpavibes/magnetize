@@ -5,12 +5,17 @@
 
 mod common;
 
+use async_trait::async_trait;
 use common::{Harness, Outcome, ScriptedBuilder, record, torrent_status, wait_phase};
 use magnetize::{
-    domain::{JobPhase, Notification},
-    traits::StateStore,
+    domain::{JobPhase, Notification, TorrentArtifact},
+    error::{MagnetizeError, Result},
+    traits::{StateStore, TorrentBuilder},
 };
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 fn success(name: &str, progress: bool) -> Outcome {
@@ -494,4 +499,87 @@ async fn unlink_failure_restores_the_record() {
     assert!(err.to_string().contains("not-a-file.torrent"), "{err}");
     let restored = h.manager.get_job(seeded.id).await.expect("record restored");
     assert_eq!(restored.phase, JobPhase::Seeding);
+}
+
+/// A builder that parks inside `build` until released by the test, so a job
+/// can be deleted mid-hash and the pre-`add_torrent` cancel guard exercised.
+struct GatedBuilder {
+    entered: mpsc::Sender<()>,
+    built: mpsc::Sender<()>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl TorrentBuilder for GatedBuilder {
+    async fn build(
+        &self,
+        payload_path: &Path,
+        torrents_dir: &Path,
+        _piece_size_kib: u32,
+        _public_ip: Option<&str>,
+        _peer_port: u16,
+    ) -> Result<TorrentArtifact> {
+        let _ = self.entered.send(()).await;
+        self.release.notified().await;
+        let info_hash = Uuid::new_v4().simple().to_string();
+        let payload_name = payload_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "payload".to_owned());
+        let torrent_path = torrents_dir.join(format!("{payload_name}.torrent"));
+        std::fs::write(&torrent_path, b"stub torrent")
+            .map_err(|err| MagnetizeError::io(&torrent_path, err))?;
+        // Signal *after* the write, so the test knows the file is on disk.
+        let _ = self.built.send(()).await;
+        Ok(TorrentArtifact {
+            info_hash,
+            torrent_path,
+            magnet_link: "magnet:?xt=urn:btih:stub".to_owned(),
+            piece_count: 1,
+            total_size: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn delete_during_torrent_build_unlinks_the_orphan() {
+    let (entered_tx, mut entered_rx) = mpsc::channel(1);
+    let (built_tx, mut built_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let h = Harness::build_with_builder(
+        vec![success("ghosted", false)],
+        2,
+        Arc::new(GatedBuilder {
+            entered: entered_tx,
+            built: built_tx,
+            release: Arc::clone(&release),
+        }),
+        None,
+        false,
+    );
+    let job = h.manager.enqueue(vec![url("ghosted")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Hashing).await;
+    entered_rx.recv().await.expect("builder parked in build");
+
+    // Delete mid-build, then let the builder finish writing the `.torrent`.
+    h.manager.delete(job.id, false).await.unwrap();
+    release.notify_one();
+    built_rx.recv().await.expect("builder wrote the .torrent");
+
+    // The pre-add cancel guard must unlink the file the stale run wrote.
+    let mut cleaned = false;
+    for _ in 0..200 {
+        let entries = std::fs::read_dir(h.torrents_dir()).expect("readable torrents dir");
+        if entries.count() == 0 {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleaned, "the cancelled run orphaned a .torrent file");
+    // The stale run never reached `add_torrent`, and the delete stuck.
+    assert_eq!(h.engine.torrent_count(), 0);
+    assert!(!h.engine.calls().iter().any(|call| call == "add"));
+    assert!(h.manager.get_job(job.id).await.is_none());
+    assert!(h.store.load().await.unwrap().is_empty());
 }

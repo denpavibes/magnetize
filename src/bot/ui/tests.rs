@@ -2,8 +2,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use super::{
-    MESSAGE_LIMIT, escape_html, human_bytes, job_card, percent, queued_text, status_text, truncate,
-    truncate_escaped,
+    MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, escape_html, human_bytes, job_card, percent, queued_text,
+    started_text, status_text, truncate, truncate_escaped,
 };
 use crate::{
     domain::{DiskSpace, JobPhase, JobRecord, TorrentStatus, TransmissionState},
@@ -186,4 +186,57 @@ fn status_text_budgets_hundreds_of_jobs_under_the_limit() {
         text.matches("<code>").count(),
         text.matches("</code>").count()
     );
+}
+
+#[test]
+fn queued_text_bounds_an_oversized_name() {
+    let mut big = job(JobPhase::Queued);
+    big.name = "n&<x".repeat(2_000);
+    let text = queued_text(&big);
+    // The header name is escaped-width bounded like the card's, so the whole
+    // message stays within the limit with balanced tags (header 2 + card 4).
+    assert!(text.chars().count() <= MESSAGE_LIMIT);
+    assert!(text.starts_with("✅ Queued <b>"));
+    assert!(text.contains('…'));
+    assert_eq!(text.matches("<b>").count(), text.matches("</b>").count());
+    assert_eq!(text.matches('<').count(), 6);
+}
+
+#[test]
+fn started_text_joins_escaped_urls_verbatim() {
+    let urls = vec![
+        "https://a.test/one".to_owned(),
+        "https://a.test/two?a=1&b=2".to_owned(),
+    ];
+    assert_eq!(
+        started_text("model.gguf", &urls),
+        "⬇️ <b>model.gguf</b>\nhttps://a.test/one\nhttps://a.test/two?a=1&amp;b=2"
+    );
+}
+
+#[test]
+fn started_text_without_urls_is_just_the_header() {
+    assert_eq!(started_text("model.gguf", &[]), "⬇️ <b>model.gguf</b>");
+}
+
+#[test]
+fn started_text_caps_a_flood_of_oversized_urls() {
+    let urls: Vec<String> = (0..500)
+        .map(|index| format!("https://a.test/{index}/{}", "u&<>".repeat(200)))
+        .collect();
+    let text = started_text("model.gguf", &urls);
+    assert!(text.chars().count() <= MESSAGE_LIMIT);
+    assert!(text.contains("more URL(s)"));
+    // Only complete, entity-safe URL lines survive: the sole raw `<` are the
+    // header's own tags, never a half-escaped URL.
+    assert_eq!(text.matches('<').count(), 2);
+    assert_eq!(text.matches("<b>").count(), text.matches("</b>").count());
+}
+
+#[test]
+fn started_text_bounds_the_notification_name() {
+    let text = started_text(&"n&<x".repeat(1_000), &[]);
+    assert!(text.contains('…'));
+    assert!(text.chars().count() <= NOTIFY_NAME_LIMIT + 16);
+    assert_eq!(text.matches('<').count(), 2);
 }

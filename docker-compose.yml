@@ -1,0 +1,40 @@
+# Magnetize + Transmission on one host. Secrets (`TRANSMISSION_USER`,
+# `TRANSMISSION_PASS`) and the shared PUID/PGID come from `.env` (see
+# `.env.example`); the bot config is bind-mounted read-only from
+# `/etc/magnetize/magnetize.toml` on the host.
+#
+# The WebUI/RPC port stays on loopback — reach it through an SSH tunnel:
+#   ssh -L 9091:127.0.0.1:9091 <vps>   then open http://127.0.0.1:9091
+
+services:
+  transmission:
+    image: lscr.io/linuxserver/transmission:latest
+    restart: unless-stopped
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      # WebUI/RPC credentials (linuxserver image env names).
+      USER: ${TRANSMISSION_USER:?set TRANSMISSION_USER in .env}
+      PASS: ${TRANSMISSION_PASS:?set TRANSMISSION_PASS in .env}
+      PEERPORT: "51413"
+      HOST_WHITELIST: "transmission,localhost,127.0.0.1"
+    ports:
+      - "127.0.0.1:9091:9091"
+      - "51413:51413"
+      - "51413:51413/udp"
+    volumes:
+      - /var/magnetize/transmission-config:/config
+      - /var/magnetize/downloads:/var/magnetize/downloads
+
+  magnetize:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - transmission
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - /etc/magnetize/magnetize.toml:/etc/magnetize/magnetize.toml:ro
+      - /var/magnetize:/var/magnetize

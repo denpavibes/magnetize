@@ -199,3 +199,31 @@ fn debug_output_redacts_secrets() {
     assert!(formatted.contains("[REDACTED]"));
     assert!(formatted.contains("9091"), "non-secret fields stay visible");
 }
+
+/// The shipped example config must parse and validate through the same
+/// [`Config::load`] path the daemon uses, so it can never drift from the
+/// schema in `src/config.rs`.
+#[test]
+fn shipped_example_config_parses_and_validates() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/magnetize.example.toml");
+    let cfg = Config::load(&example).expect("the shipped example config must load");
+    assert_eq!(cfg.telegram.allowed_user_ids, vec![123456789]);
+    assert!(!cfg.telegram.bot_token.trim().is_empty());
+    assert_eq!(cfg.paths.torrents_dir, Path::new("/var/magnetize/torrents"));
+    assert_eq!(
+        cfg.paths.downloads_dir,
+        Path::new("/var/magnetize/downloads")
+    );
+    assert_eq!(cfg.paths.staging_dir, Path::new("/var/magnetize/staging"));
+    assert_eq!(cfg.paths.state_file, Path::new("/var/magnetize/state.json"));
+    assert_eq!(
+        cfg.transmission.rpc_url,
+        "http://transmission:9091/transmission/rpc"
+    );
+    assert_eq!(cfg.transmission.peer_port, 51413);
+    assert_eq!(cfg.transmission.public_ip, None);
+    assert_eq!(cfg.download.piece_size_kib, 2048);
+    assert_eq!(cfg.download.max_concurrent, 2);
+    assert_eq!(cfg.download.min_free_space_mb, 2048);
+    assert_eq!(cfg.download.retry_attempts, 3);
+}

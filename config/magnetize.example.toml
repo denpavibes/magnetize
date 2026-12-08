@@ -1,0 +1,44 @@
+# magnetize.toml — example configuration.
+#
+# Copy to /etc/magnetize/magnetize.toml (chmod 640, root:magnetize or the
+# container UID) and fill in the secrets. Every section below mirrors the
+# schema in src/config.rs; a drift test in tests/config.rs loads this file.
+
+[telegram]
+# Token from @BotFather.
+bot_token = "123456:REPLACE_ME_WITH_BOTFATHER_TOKEN"
+# Zero-trust whitelist: these Telegram user IDs may drive the bot.
+# Find yours by messaging @userinfobot.
+allowed_user_ids = [123456789]
+
+[paths]
+# Directory layout shared by the systemd and Docker deployments.
+torrents_dir = "/var/magnetize/torrents"
+downloads_dir = "/var/magnetize/downloads"
+staging_dir = "/var/magnetize/staging"
+state_file = "/var/magnetize/state.json"
+
+[transmission]
+# Docker Compose: the service name on the compose network resolves.
+rpc_url = "http://transmission:9091/transmission/rpc"
+# Bare-metal (systemd + transmission-daemon on the same host):
+# rpc_url = "http://127.0.0.1:9091/transmission/rpc"
+# Must match the RPC credentials configured in Transmission.
+username = "admin"
+password = "REPLACE_ME"
+# Announced peer port; keep it in sync with Transmission's peer port and
+# the firewall/NAT mapping.
+peer_port = 51413
+# Optional: pin the announce address. When omitted, magnetize auto-detects
+# the public IP at startup.
+# public_ip = "203.0.113.10"
+
+[download]
+# Torrent piece size in KiB (power of two, 16..=65536).
+piece_size_kib = 2048
+# Simultaneous download workers.
+max_concurrent = 2
+# Refuse to start a job below this free space (MB).
+min_free_space_mb = 2048
+# Retry attempts per download before the job fails.
+retry_attempts = 3
