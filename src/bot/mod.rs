@@ -1,0 +1,248 @@
+//! Telegram bot controller.
+//!
+//! [`BotCore`] is the pure decision layer — user input in, [`BotResponse`]
+//! out — so routing, authorization, and rendering are fully testable without
+//! a network. `wire.rs` supplies the thin teloxide plumbing: update
+//! filtering, dispatcher wiring, message editing/sending, and the
+//! [`Notifier`] bridge that pushes lifecycle events back into the chat.
+
+mod callback;
+mod keyboard;
+mod parser;
+mod ui;
+mod wire;
+
+pub use callback::CallbackAction;
+pub use keyboard::{InlineButton, InlineKeyboard, job_keyboard};
+pub use parser::{AddRequest, parse_add};
+pub use wire::{TelegramNotifier, run_dispatcher};
+
+use keyboard::delete_keyboard;
+
+use std::{collections::HashSet, path::PathBuf};
+
+use crate::{
+    domain::{JobId, JobRecord},
+    manager::JobManager,
+};
+
+/// Telegram's alert-toast character limit.
+const TOAST_LIMIT: usize = 200;
+
+/// What the bot wants Telegram to do with a reply; rendered by `wire`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotResponse {
+    /// Send (or, in callback context, edit the source message) an HTML text.
+    Send {
+        text: String,
+        keyboard: Option<InlineKeyboard>,
+    },
+    /// Answer a callback query with a short toast; sent as a message when
+    /// produced outside callback context.
+    Toast(String),
+    /// Upload the generated `.torrent` file with an HTML caption.
+    Document { path: PathBuf, caption: String },
+    /// Do nothing: produced for unauthorized senders so the bot never leaks
+    /// its presence (messages drop silently; callbacks are still answered).
+    Ignore,
+}
+
+const HELP: &str = concat!(
+    "🧲 <b>magnetize</b>\n\n",
+    "/add &lt;url&gt;… [--output NAME] — queue one or more downloads\n",
+    "/status — disk space, Transmission, and all jobs\n",
+    "…or just paste a bare URL to queue it.\n\n",
+    "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, 🗑 delete.",
+);
+
+/// Pure controller: whitelists users and turns input into [`BotResponse`]s.
+#[derive(Clone)]
+pub struct BotCore {
+    manager: JobManager,
+    allowed_user_ids: HashSet<i64>,
+}
+
+impl BotCore {
+    pub fn new(manager: JobManager, allowed_user_ids: Vec<i64>) -> Self {
+        Self {
+            manager,
+            allowed_user_ids: allowed_user_ids.into_iter().collect(),
+        }
+    }
+
+    pub fn is_allowed(&self, user_id: i64) -> bool {
+        self.allowed_user_ids.contains(&user_id)
+    }
+
+    /// Routes a plain-text message: `/add`, `/status`, `/start`, or a bare
+    /// URL.
+    pub async fn on_message(&self, user_id: i64, text: &str) -> BotResponse {
+        if !self.is_allowed(user_id) {
+            return BotResponse::Ignore;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            return help();
+        }
+        let (head, args) = match text.split_once(char::is_whitespace) {
+            Some((head, args)) => (head, args),
+            None => (text, ""),
+        };
+        let command = head
+            .split_once('@')
+            .map_or(head, |(base, _)| base)
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        match command.as_str() {
+            "start" | "help" => help(),
+            "add" | "download" => self.add(args).await,
+            "status" | "list" => self.status().await,
+            _ if head.starts_with('/') => BotResponse::Send {
+                text: format!(
+                    "🤷 Unknown command <code>{}</code> — try /help.",
+                    ui::escape_html(&command)
+                ),
+                keyboard: None,
+            },
+            // Bare (possibly multi-line) URL input.
+            _ => self.add(text).await,
+        }
+    }
+
+    /// Routes an inline-keyboard callback payload.
+    pub async fn on_callback(&self, user_id: i64, data: &str) -> BotResponse {
+        if !self.is_allowed(user_id) {
+            return BotResponse::Ignore;
+        }
+        match CallbackAction::decode(data) {
+            None => BotResponse::Toast("🤷 Unknown action".to_owned()),
+            Some(action) => match action {
+                CallbackAction::Pause(id) => self.toggle(id, true).await,
+                CallbackAction::Resume(id) => self.toggle(id, false).await,
+                CallbackAction::Refresh(id) | CallbackAction::DeleteCancel(id) => {
+                    self.card(id).await
+                }
+                CallbackAction::Magnet(id) => self.magnet(id).await,
+                CallbackAction::DeletePrompt(id) => self.prompt_delete(id).await,
+                CallbackAction::DeleteTorrent(id) => self.delete(id, false).await,
+                CallbackAction::DeleteAll(id) => self.delete(id, true).await,
+            },
+        }
+    }
+}
+
+impl BotCore {
+    async fn add(&self, args: &str) -> BotResponse {
+        match parser::parse_add(args) {
+            Err(err) => BotResponse::Send {
+                text: format!("⚠️ {}", ui::escape_html(&err)),
+                keyboard: None,
+            },
+            Ok(request) => match self
+                .manager
+                .enqueue(request.urls, request.output_name)
+                .await
+            {
+                Ok(job) => BotResponse::Send {
+                    text: ui::queued_text(&job),
+                    keyboard: Some(job_keyboard(&job)),
+                },
+                Err(err) => BotResponse::Send {
+                    text: format!("⚠️ {}", ui::escape_html(&err.to_string())),
+                    keyboard: None,
+                },
+            },
+        }
+    }
+
+    async fn status(&self) -> BotResponse {
+        let snapshot = self.manager.status_snapshot().await;
+        BotResponse::Send {
+            text: ui::status_text(&snapshot),
+            keyboard: None,
+        }
+    }
+
+    async fn toggle(&self, job_id: JobId, pause: bool) -> BotResponse {
+        let result = if pause {
+            self.manager.pause(job_id).await
+        } else {
+            self.manager.resume(job_id).await
+        };
+        match result {
+            Ok(job) => card_response(&job),
+            Err(err) => toast(&err.to_string()),
+        }
+    }
+
+    async fn card(&self, job_id: JobId) -> BotResponse {
+        match self.manager.get_job(job_id).await {
+            Some(job) => card_response(&job),
+            None => toast("🤷 Job not found"),
+        }
+    }
+
+    async fn magnet(&self, job_id: JobId) -> BotResponse {
+        match self.manager.get_job(job_id).await {
+            Some(job) => match (&job.torrent_path, &job.magnet_link) {
+                (Some(path), Some(magnet)) if path.exists() => BotResponse::Document {
+                    path: path.clone(),
+                    caption: format!(
+                        "🧲 <b>{}</b>\n\n<code>{}</code>",
+                        ui::escape_html(&job.name),
+                        ui::escape_html(magnet)
+                    ),
+                },
+                _ => toast("🧲 No torrent file yet"),
+            },
+            None => toast("🤷 Job not found"),
+        }
+    }
+
+    async fn prompt_delete(&self, job_id: JobId) -> BotResponse {
+        match self.manager.get_job(job_id).await {
+            Some(job) => BotResponse::Send {
+                text: format!("🗑 Delete <b>{}</b>?", ui::escape_html(&job.name)),
+                keyboard: Some(delete_keyboard(job_id)),
+            },
+            None => toast("🤷 Job not found"),
+        }
+    }
+
+    async fn delete(&self, job_id: JobId, delete_local_data: bool) -> BotResponse {
+        let name = self.manager.get_job(job_id).await.map(|job| job.name);
+        let scope = if delete_local_data {
+            " (torrent + files)"
+        } else {
+            " (torrent only)"
+        };
+        match self.manager.delete(job_id, delete_local_data).await {
+            Ok(()) => BotResponse::Send {
+                text: match name {
+                    Some(name) => format!("🗑 Deleted <b>{}</b>{scope}", ui::escape_html(&name)),
+                    None => format!("🗑 Deleted job <code>{job_id}</code>{scope}"),
+                },
+                keyboard: None,
+            },
+            Err(err) => toast(&err.to_string()),
+        }
+    }
+}
+
+fn help() -> BotResponse {
+    BotResponse::Send {
+        text: HELP.to_owned(),
+        keyboard: None,
+    }
+}
+
+fn toast(text: &str) -> BotResponse {
+    BotResponse::Toast(ui::truncate(text, TOAST_LIMIT))
+}
+
+fn card_response(job: &JobRecord) -> BotResponse {
+    BotResponse::Send {
+        text: ui::job_card(job, None),
+        keyboard: Some(job_keyboard(job)),
+    }
+}

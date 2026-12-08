@@ -1,7 +1,9 @@
+pub mod bot;
 pub mod config;
 pub mod domain;
 pub mod downloader;
 pub mod error;
+pub mod manager;
 pub mod state;
 pub mod torrent;
 pub mod traits;
