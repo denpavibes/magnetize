@@ -161,3 +161,12 @@ RUST_LOG=magnetize=debug ./target/release/magnetize --config ./magnetize.toml
 
 Tests use `wiremock` for HTTP/RPC and `tempfile` for the filesystem — no
 live Transmission or Telegram needed.
+
+## License
+
+Distributed under the MIT License. See [LICENSE](LICENSE) for details.
+
+```text
+MIT License
+Copyright (c) 2026 denpamusic
+```

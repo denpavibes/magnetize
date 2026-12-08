@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Pure-Rust Telegram bot for VPS-to-BitTorrent transit downloads"
+license = "MIT"
 
 [dependencies]
 async-trait = "0.1"
