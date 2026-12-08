@@ -84,8 +84,9 @@ sudo mkdir -p /etc/magnetize
 sudo chown -R 1000:1000 /var/magnetize
 
 # 2. Config + secrets.
-sudo cp config/magnetize.example.toml /etc/magnetize/magnetize.toml
-sudo chmod 640 /etc/magnetize/magnetize.toml   # edit token, whitelist, password
+sudo install -Dm 640 -o root -g 1000 config/magnetize.example.toml \
+    /etc/magnetize/magnetize.toml   # edit token, whitelist, password
+                                   # (match the group to PGID if you change it)
 cp .env.example .env                            # set TRANSMISSION_USER/PASS, PUID/PGID
 
 # 3. Bring it up.
@@ -120,21 +121,26 @@ sudo systemctl start transmission-daemon
 sudo useradd --no-create-home --shell /usr/sbin/nologin magnetize
 sudo mkdir -p /var/magnetize/{torrents,downloads,staging}
 sudo chown -R magnetize:debian-transmission /var/magnetize
+# Group-writable downloads lets transmission-daemon delete local files on
+# "Torrent + Files" removal; torrents/staging stay private to magnetize.
+sudo chmod 2775 /var/magnetize/downloads
+sudo chmod 750 /var/magnetize/{torrents,staging}
 cargo build --release --locked
 sudo install -m 755 target/release/magnetize /usr/local/bin/magnetize
 
-# 3. Config and unit.
-sudo cp config/magnetize.example.toml /etc/magnetize/magnetize.toml  # rpc_url 127.0.0.1
-sudo chmod 640 /etc/magnetize/magnetize.toml
+# 3. Config and unit (install also creates /etc/magnetize if missing).
+sudo install -Dm 640 -o root -g magnetize config/magnetize.example.toml \
+    /etc/magnetize/magnetize.toml   # edit token, whitelist, rpc_url 127.0.0.1
 sudo cp deploy/magnetize.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now magnetize
 journalctl -u magnetize -f
 ```
 
-The unit runs as `magnetize:debian-transmission` with `UMask=0002` so seeded
-files stay group-writable by both, and is hardened with `ProtectSystem=strict`
-(only `/var/magnetize` is writable; `/etc/magnetize` is read-only).
+The unit runs as `magnetize:debian-transmission` with `SupplementaryGroups=magnetize`
+(config group access) and `UMask=0002` so seeded files stay group-writable by
+both, and is hardened with `ProtectSystem=strict` (only `/var/magnetize` is
+writable; `/etc/magnetize` is read-only).
 
 ## Development
 

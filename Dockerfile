@@ -23,6 +23,11 @@ RUN mkdir src \
     && rm -rf src
 
 COPY src/ src/
+# Drop the stub crate's artifacts so the real build can never silently reuse
+# the stub binary (deterministic timestamps would otherwise let `cargo`
+# consider it fresh) — dependency layers above stay fully cached.
+RUN rm -rf target/release/magnetize target/release/deps/magnetize* \
+    target/release/deps/libmagnetize*
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim

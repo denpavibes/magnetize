@@ -8,6 +8,10 @@ Type=simple
 User=magnetize
 # Group-shared with transmission-daemon so seeded files stay writable by both.
 Group=debian-transmission
+# Membership in the primary `magnetize` group makes the root:magnetize 640
+# config readable, while supplementary groups don't grant write access to
+# transmission-daemon.
+SupplementaryGroups=magnetize
 UMask=0002
 ExecStart=/usr/local/bin/magnetize --config /etc/magnetize/magnetize.toml
 Restart=on-failure

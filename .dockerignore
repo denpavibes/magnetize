@@ -8,6 +8,12 @@ target/
 
 # Workspace-local notes.
 report.md
+*_qa_review.md
+
+# Docs, tests, and deploy assets are not part of the runtime image.
+docs/
+tests/
+deploy/
 
 # Local secrets; the example stays in the build context for reference.
 .env

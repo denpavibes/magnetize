@@ -1,8 +1,9 @@
 # magnetize.toml — example configuration.
 #
-# Copy to /etc/magnetize/magnetize.toml (chmod 640, root:magnetize or the
-# container UID) and fill in the secrets. Every section below mirrors the
-# schema in src/config.rs; a drift test in tests/config.rs loads this file.
+# Copy to /etc/magnetize/magnetize.toml as root:magnetize 640 (systemd) or
+# root:<PGID> 640 (Docker Compose) and fill in the secrets. Every section
+# below mirrors the schema in src/config.rs; a drift test in tests/config.rs
+# loads this file.
 
 [telegram]
 # Token from @BotFather.
