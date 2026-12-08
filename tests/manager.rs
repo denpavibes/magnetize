@@ -10,6 +10,7 @@ use magnetize::{
     domain::{JobPhase, Notification},
     traits::StateStore,
 };
+use std::time::Duration;
 use uuid::Uuid;
 
 fn success(name: &str, progress: bool) -> Outcome {
@@ -40,8 +41,8 @@ async fn happy_path_reaches_seeding_and_announces() {
     );
     assert!(seeded.torrent_path.as_deref().unwrap().exists());
 
-    // The fake builder and fake engine each mint their own hash (the real
-    // Transmission agrees with the builder, so this divergence is fake-only).
+    // With `with_hash`/`with_fixed_hash` the builder and engine agree on one
+    // info hash (without them each fake mints its own — fake-only divergence).
     let calls = h.engine.calls();
     assert!(calls.contains(&"add".to_owned()));
     assert!(calls.iter().any(|call| call.starts_with("verify:")));
@@ -270,4 +271,227 @@ async fn snapshot_captures_rpc_and_disk_failures() {
     );
     // No configured disk space => the probe failure is captured, not fatal.
     assert!(snapshot.disk.is_none());
+}
+
+#[tokio::test]
+async fn queued_job_under_a_full_semaphore_can_be_cancelled_and_deleted() {
+    // One slot occupied by a gate-blocked job; the second sits Queued.
+    let h = Harness::build(vec![Outcome::CancelGate], 1);
+    let first = h.manager.enqueue(vec![url("first")], None).await.unwrap();
+    wait_phase(&h.manager, first.id, JobPhase::Downloading).await;
+    let second = h.manager.enqueue(vec![url("second")], None).await.unwrap();
+
+    // Cancelling a Queued job (no worker holding it) settles it in Paused.
+    h.manager.pause(second.id).await.unwrap();
+    wait_phase(&h.manager, second.id, JobPhase::Paused).await;
+    // Deleting it while still queued unwinds cleanly.
+    h.manager.delete(second.id, false).await.unwrap();
+    assert!(h.manager.get_job(second.id).await.is_none());
+    assert!(h.manager.get_job(first.id).await.is_some());
+}
+
+#[tokio::test]
+async fn deleting_a_downloading_job_never_resurrects_it() {
+    let h = Harness::build(vec![Outcome::CancelGate], 2);
+    let job = h
+        .manager
+        .enqueue(vec![url("in-flight")], None)
+        .await
+        .unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+
+    h.manager.delete(job.id, false).await.unwrap();
+    // Give the unwinding worker time to hit its cancel checkpoint and try
+    // (illegally) to settle or persist the deleted record.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.manager.get_job(job.id).await.is_none());
+    assert!(h.manager.list_jobs().await.is_empty());
+    let saved = h.store.load().await.unwrap();
+    assert!(
+        saved.is_empty(),
+        "deleted job resurrected in state: {saved:?}"
+    );
+}
+
+#[tokio::test]
+async fn rapid_pause_then_resume_is_not_clobbered_by_the_old_worker() {
+    let h = Harness::build(vec![Outcome::CancelGate, success("raced", false)], 2);
+    let job = h.manager.enqueue(vec![url("raced")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+
+    // Pause and resume back-to-back: the old worker unwinds late and must
+    // not settle the job back into Paused over the fresh run.
+    h.manager.pause(job.id).await.unwrap();
+    h.manager.resume(job.id).await.unwrap();
+    let seeded = wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    assert!(seeded.info_hash.is_some());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let final_job = h.manager.get_job(job.id).await.unwrap();
+    assert_eq!(final_job.phase, JobPhase::Seeding);
+}
+
+#[tokio::test]
+async fn delete_all_tolerates_a_missing_torrent_file() {
+    let h = Harness::build(vec![success("ghost", false)], 2);
+    let job = h.manager.enqueue(vec![url("ghost")], None).await.unwrap();
+    let seeded = wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    let hash = seeded.info_hash.clone().unwrap();
+    // Remove the `.torrent` behind the record's back, then delete with local
+    // data: the unlink must tolerate NotFound.
+    std::fs::remove_file(seeded.torrent_path.clone().unwrap()).unwrap();
+    h.manager.delete(job.id, true).await.unwrap();
+    assert_eq!(h.engine.last_remove(&hash), Some(true));
+    assert!(h.manager.list_jobs().await.is_empty());
+}
+
+#[tokio::test]
+async fn delete_restores_the_record_when_torrent_removal_fails() {
+    let h = Harness::build(vec![success("stubborn", false)], 2);
+    let job = h
+        .manager
+        .enqueue(vec![url("stubborn")], None)
+        .await
+        .unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    h.engine.with_remove_error("daemon busy");
+
+    let err = h.manager.delete(job.id, false).await.unwrap_err();
+    assert!(err.to_string().contains("daemon busy"), "{err}");
+    // The record was restored, so memory and state.json stay in sync.
+    let restored = h.manager.get_job(job.id).await.expect("record restored");
+    assert_eq!(restored.phase, JobPhase::Seeding);
+    let saved = h.store.load().await.unwrap();
+    assert_eq!(saved.len(), 1);
+}
+
+#[tokio::test]
+async fn recover_covers_every_phase() {
+    let h = Harness::build(vec![], 2);
+    let phases = [
+        JobPhase::Queued,
+        JobPhase::Downloading,
+        JobPhase::Hashing,
+        JobPhase::Paused,
+        JobPhase::Failed,
+        JobPhase::Seeding,
+    ];
+    let records: Vec<_> = phases
+        .iter()
+        .enumerate()
+        .map(|(index, phase)| record(Uuid::new_v4(), &format!("job-{index}.bin"), *phase))
+        .collect();
+    *h.store.jobs.lock().unwrap() = records.clone();
+
+    h.manager.recover().await.unwrap();
+    let jobs = h.manager.list_jobs().await;
+    assert_eq!(jobs.len(), phases.len());
+    for (index, phase) in phases.iter().enumerate() {
+        let restored = jobs
+            .iter()
+            .find(|job| job.id == records[index].id)
+            .expect("record recovered");
+        let expected = match phase {
+            JobPhase::Queued | JobPhase::Downloading | JobPhase::Hashing => JobPhase::Paused,
+            other => *other,
+        };
+        assert_eq!(restored.phase, expected, "{}", records[index].name);
+    }
+}
+
+#[tokio::test]
+async fn seeded_job_carries_the_agreed_info_hash() {
+    // Builder and engine agree on one fixed hash, so the record's info hash,
+    // the magnet link, and the daemon's torrent key all line up.
+    let hash = "abcdef0123456789abcdef0123456789abcdef01";
+    let builder = ScriptedBuilder::ok();
+    builder.with_hash(hash);
+    let h = Harness::build_with(vec![success("agreed", false)], 2, builder, None, false);
+    h.engine.with_fixed_hash(hash);
+    let job = h.manager.enqueue(vec![url("agreed")], None).await.unwrap();
+    let seeded = wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    assert_eq!(seeded.info_hash.as_deref(), Some(hash));
+    let expected_magnet = format!("magnet:?xt=urn:btih:{hash}");
+    assert_eq!(
+        seeded.magnet_link.as_deref(),
+        Some(expected_magnet.as_str())
+    );
+    assert!(h.engine.is_seeded(hash));
+
+    // Deleting the seeded job removes exactly that daemon torrent.
+    h.manager.delete(job.id, false).await.unwrap();
+    assert_eq!(h.engine.last_remove(hash), Some(false));
+    assert!(!h.engine.is_seeded(hash));
+}
+
+#[tokio::test]
+async fn control_error_branches_report_not_found_and_invalid_phase() {
+    let h = Harness::build(vec![success("ctrl", false)], 2);
+    // Unknown job: every control path reports not-found.
+    let ghost = Uuid::new_v4();
+    let not_found = ghost.simple().to_string();
+    for result in [
+        h.manager.pause(ghost).await.map(|_| ()),
+        h.manager.resume(ghost).await.map(|_| ()),
+        h.manager.delete(ghost, false).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains(&not_found), "{err}");
+    }
+
+    // A Seeding job cannot be resumed (it has no download to re-queue);
+    // pausing it stops the torrent; re-pausing is a no-op success.
+    let job = h.manager.enqueue(vec![url("ctrl")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    let refused = h.manager.resume(job.id).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("cannot resume a 'seeding' job")
+    );
+    let paused = h.manager.pause(job.id).await.unwrap();
+    assert_eq!(paused.phase, JobPhase::Paused);
+    let again = h.manager.pause(job.id).await.unwrap();
+    assert_eq!(again.phase, JobPhase::Paused);
+}
+
+#[tokio::test]
+async fn pause_error_branches_cover_failed_and_hashless_seeding() {
+    let h = Harness::build(vec![], 2);
+    // Recovery keeps `Failed` and `Seeding` as-is, so both can be driven
+    // straight into their erroring pause branches.
+    let failed = record(Uuid::new_v4(), "failed.bin", JobPhase::Failed);
+    let hashless = record(Uuid::new_v4(), "hashless.bin", JobPhase::Seeding);
+    *h.store.jobs.lock().unwrap() = vec![failed.clone(), hashless.clone()];
+    h.manager.recover().await.unwrap();
+
+    let err = h.manager.pause(failed.id).await.unwrap_err();
+    assert!(
+        err.to_string().contains("cannot pause a 'failed' job"),
+        "{err}"
+    );
+    let err = h.manager.pause(hashless.id).await.unwrap_err();
+    assert!(
+        err.to_string().contains("seeding job carries no info hash"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn unlink_failure_restores_the_record() {
+    let h = Harness::build(vec![], 2);
+    // A Seeding record whose `.torrent` path is actually a directory: the
+    // unlink fails with something other than NotFound, so the record must
+    // come back and the error must propagate.
+    let dir = h.torrents_dir().join("not-a-file.torrent");
+    std::fs::create_dir(&dir).unwrap();
+    let mut seeded = record(Uuid::new_v4(), "stubborn.bin", JobPhase::Seeding);
+    seeded.info_hash = Some("feedface".to_owned());
+    seeded.torrent_path = Some(dir);
+    *h.store.jobs.lock().unwrap() = vec![seeded.clone()];
+    h.manager.recover().await.unwrap();
+
+    let err = h.manager.delete(seeded.id, true).await.unwrap_err();
+    assert!(err.to_string().contains("not-a-file.torrent"), "{err}");
+    let restored = h.manager.get_job(seeded.id).await.expect("record restored");
+    assert_eq!(restored.phase, JobPhase::Seeding);
 }

@@ -6,14 +6,14 @@
 use std::{net::IpAddr, process::ExitCode, sync::Arc, time::Duration};
 
 use clap::Parser;
-use teloxide::{Bot, types::ChatId};
+use teloxide::Bot;
 use tracing_subscriber::EnvFilter;
 
 use magnetize::{
     bot::{BotCore, TelegramNotifier, run_dispatcher},
     config::Config,
     downloader::HttpDownloader,
-    error::{MagnetizeError, Result},
+    error::Result,
     manager::{JobManager, ManagerConfig},
     state::JsonStateStore,
     torrent::V1TorrentBuilder,
@@ -22,7 +22,7 @@ use magnetize::{
 };
 
 /// Endpoints tried in order for public-IP auto-detection.
-const IP_ENDPOINTS: [&str; 2] = ["https://ifconfig.me", "https://api.ipify.org"];
+const IP_ENDPOINTS: [&str; 2] = ["https://api.ipify.org", "https://ifconfig.me/ip"];
 
 /// Public-IP probe timeout.
 const IP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -75,13 +75,6 @@ async fn run(config_path: &std::path::Path) -> Result<()> {
     };
 
     let bot = Bot::new(config.telegram.bot_token.clone());
-    // Private-chat convention: each whitelisted user id doubles as a chat id.
-    let owner_id = *config
-        .telegram
-        .allowed_user_ids
-        .first()
-        .ok_or_else(|| MagnetizeError::Config("allowed_user_ids is empty".into()))?;
-    let chat_id = ChatId(owner_id);
     let notifier: Arc<dyn Notifier> = Arc::new(TelegramNotifier::new(
         bot.clone(),
         &config.telegram.allowed_user_ids,
@@ -98,7 +91,7 @@ async fn run(config_path: &std::path::Path) -> Result<()> {
         manager.clone(),
         config.telegram.allowed_user_ids.clone(),
     ));
-    run_dispatcher(bot, core, chat_id).await;
+    run_dispatcher(bot, core).await;
     manager.shutdown().await;
     tracing::info!("dispatcher stopped; shutdown complete");
     Ok(())
@@ -134,8 +127,9 @@ fn build_manager(
     ))
 }
 
-/// Queries the IP endpoints in order; returns the first response that parses
-/// as an [`IpAddr`]. Never fatal — absence just means no announced address.
+/// Queries the IP endpoints in order; returns the first successful response
+/// that parses as an [`IpAddr`]. Never fatal — absence just means no
+/// announced address.
 async fn detect_public_ip() -> Option<IpAddr> {
     let client = reqwest::Client::builder()
         .timeout(IP_TIMEOUT)
@@ -145,6 +139,9 @@ async fn detect_public_ip() -> Option<IpAddr> {
         let Ok(response) = client.get(url).send().await else {
             continue;
         };
+        if !response.status().is_success() {
+            continue;
+        }
         let Ok(body) = response.text().await else {
             continue;
         };

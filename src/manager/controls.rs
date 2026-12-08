@@ -2,8 +2,6 @@
 
 use std::path::Path;
 
-use tokio_util::sync::CancellationToken;
-
 use crate::{
     domain::{JobId, JobPhase, JobRecord},
     error::{MagnetizeError, Result},
@@ -72,13 +70,15 @@ impl JobManager {
                     .await
                     .ok_or_else(|| Self::not_found(job_id))?;
                 self.persist().await?;
-                // Fresh token: a pause cancelled the previous one and the
-                // worker must not exit on the stale signal.
-                self.tokens
-                    .write()
-                    .await
-                    .insert(job_id, CancellationToken::new());
-                tokio::spawn(super::pipeline::run(self.clone(), job_id));
+                // Fresh run: the pause cancelled the previous token, and the
+                // old worker must not clobber this job while it unwinds.
+                let (generation, token) = self.register_run(job_id).await;
+                tokio::spawn(super::pipeline::run(
+                    self.clone(),
+                    job_id,
+                    generation,
+                    token,
+                ));
                 Ok(record)
             }
             (phase, _) => Err(MagnetizeError::InvalidInput(format!(
@@ -87,26 +87,35 @@ impl JobManager {
         }
     }
 
-    /// Deletes a job: the in-memory record and its token go first so an
+    /// Deletes a job: the in-memory record and its run go first so an
     /// exiting worker cannot resurrect the deleted job, then the Transmission
     /// torrent is removed (optionally with local data) and the `.torrent`
-    /// file unlinked when requested.
+    /// file unlinked when requested. On a remove/unlink failure the record
+    /// is restored, so memory, `state.json`, and the daemon cannot desync.
     pub async fn delete(&self, job_id: JobId, delete_local_data: bool) -> Result<()> {
-        let record = self
-            .jobs
-            .write()
-            .await
-            .remove(&job_id)
-            .ok_or_else(|| Self::not_found(job_id))?;
-        if let Some(token) = self.tokens.write().await.remove(&job_id) {
-            token.cancel();
-        }
+        let record = {
+            let mut table = self.table.write().await;
+            let record = table
+                .jobs
+                .remove(&job_id)
+                .ok_or_else(|| Self::not_found(job_id))?;
+            if let Some(run) = table.runs.remove(&job_id) {
+                run.token.cancel();
+            }
+            record
+        };
         if let Some(hash) = record.info_hash.as_deref() {
-            self.engine.remove_torrent(hash, delete_local_data).await?;
+            if let Err(err) = self.engine.remove_torrent(hash, delete_local_data).await {
+                self.table.write().await.jobs.insert(job_id, record);
+                return Err(err);
+            }
         }
         if delete_local_data {
             if let Some(path) = record.torrent_path.as_deref() {
-                remove_torrent_file(path).await?;
+                if let Err(err) = remove_torrent_file(path).await {
+                    self.table.write().await.jobs.insert(job_id, record);
+                    return Err(err);
+                }
             }
         }
         self.persist().await?;

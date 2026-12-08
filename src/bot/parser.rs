@@ -22,11 +22,11 @@ pub fn parse_add(args: &str) -> Result<AddRequest, String> {
                 Some(value) => value,
                 None => return Err(format!("'{token}' requires a value")),
             };
-            output_name = Some(set_output_name(&mut output_name, value)?);
+            output_name = Some(parse_output_name(value)?);
             continue;
         }
         if let Some(value) = token.strip_prefix("--output=") {
-            output_name = Some(set_output_name(&mut output_name, value)?);
+            output_name = Some(parse_output_name(value)?);
             continue;
         }
         if token.starts_with('-') {
@@ -41,12 +41,13 @@ pub fn parse_add(args: &str) -> Result<AddRequest, String> {
     Ok(AddRequest { urls, output_name })
 }
 
-fn set_output_name(slot: &mut Option<String>, value: &str) -> Result<String, String> {
+/// Validates one `--output` flag value: trims it and rejects blanks. Pure —
+/// the caller decides what to do with the result.
+fn parse_output_name(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("the output name must not be empty".to_owned());
     }
-    *slot = Some(value.to_owned());
     Ok(value.to_owned())
 }
 

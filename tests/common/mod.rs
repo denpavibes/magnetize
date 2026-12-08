@@ -138,19 +138,30 @@ impl Downloader for ScriptedDownloader {
 /// Builder that always (or always not) succeeds, writing a stub `.torrent`.
 pub struct ScriptedBuilder {
     fail: Mutex<Option<String>>,
+    /// When set, `build` mints this exact info hash so `MockEngine::add_torrent`
+    /// (which otherwise mints its own) can be made to agree for assertions.
+    hash: Mutex<Option<String>>,
 }
 
 impl ScriptedBuilder {
     pub fn ok() -> Self {
         Self {
             fail: Mutex::new(None),
+            hash: Mutex::new(None),
         }
     }
 
     pub fn failing(reason: &str) -> Self {
         Self {
             fail: Mutex::new(Some(reason.to_owned())),
+            hash: Mutex::new(None),
         }
+    }
+
+    /// Forces every built artifact to carry `hash` as its info hash.
+    pub fn with_hash(&self, hash: &str) -> &Self {
+        *self.hash.lock().unwrap() = Some(hash.to_owned());
+        self
     }
 }
 
@@ -167,7 +178,12 @@ impl TorrentBuilder for ScriptedBuilder {
         if let Some(reason) = self.fail.lock().unwrap().clone() {
             return Err(MagnetizeError::Torrent(reason));
         }
-        let info_hash = Uuid::new_v4().simple().to_string();
+        let info_hash = self
+            .hash
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         let payload_name = payload_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -202,6 +218,8 @@ struct EngineState {
     list_error: Option<String>,
     add_error: Option<String>,
     remove_error: Option<String>,
+    /// When set, every `add_torrent` returns this hash instead of a fresh one.
+    fixed_hash: Option<String>,
 }
 
 impl MockEngine {
@@ -222,6 +240,13 @@ impl MockEngine {
 
     pub fn with_remove_error(&self, error: &str) -> &Self {
         self.state.lock().unwrap().remove_error = Some(error.to_owned());
+        self
+    }
+
+    /// Makes every `add_torrent` return `hash`, agreeing with a
+    /// `ScriptedBuilder::with_hash` fixture.
+    pub fn with_fixed_hash(&self, hash: &str) -> &Self {
+        self.state.lock().unwrap().fixed_hash = Some(hash.to_owned());
         self
     }
 
@@ -274,7 +299,10 @@ impl TorrentEngine for MockEngine {
         if let Some(error) = state.add_error.clone() {
             return Err(MagnetizeError::Transmission(error));
         }
-        let hash = Uuid::new_v4().simple().to_string();
+        let hash = state
+            .fixed_hash
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         state.torrents.insert(hash.clone(), torrent_bytes.to_vec());
         Ok(hash)
     }

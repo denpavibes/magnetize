@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use teloxide::{
     Bot, RequestError,
     dispatching::{Dispatcher, UpdateFilterExt},
-    dptree::{deps, entry},
+    dptree,
+    dptree::entry,
     payloads::{
         AnswerCallbackQuerySetters, EditMessageTextSetters, SendDocumentSetters, SendMessageSetters,
     },
@@ -26,37 +27,53 @@ use crate::{
     traits::Notifier,
 };
 
-use super::{BotCore, BotResponse, InlineKeyboard, ui};
+use super::{
+    BotCore, BotResponse, CAPTION_MAGNET_LIMIT, ERROR_SENTENCE_LIMIT, InlineKeyboard,
+    errors::{TolerantErrorHandler, redact_token},
+    ui,
+};
+
+/// Escaped-width budget for a job name inside a notification text, so the
+/// rendered message stays within [`ui::MESSAGE_LIMIT`] even before escaping.
+const NOTIFY_NAME_LIMIT: usize = 200;
 
 /// Pushes job lifecycle notifications into every allowed owner's chat.
 #[derive(Clone)]
 pub struct TelegramNotifier {
     bot: Bot,
     chat_ids: Vec<ChatId>,
+    /// The bot token, kept for redacting it out of delivery-error text.
+    token: String,
 }
 
 impl TelegramNotifier {
     /// One `ChatId` per whitelisted user id (private-chat convention).
     pub fn new(bot: Bot, allowed_user_ids: &[i64]) -> Self {
         Self {
+            token: bot.token().to_owned(),
             bot,
             chat_ids: allowed_user_ids.iter().copied().map(ChatId).collect(),
         }
     }
 
-    fn delivery_error(err: RequestError) -> MagnetizeError {
-        MagnetizeError::Notification(err.to_string())
+    /// Maps a delivery failure to a typed error. `RequestError`'s `Display`
+    /// can embed the request URL — bot token and all — so the token is
+    /// redacted before it becomes error text.
+    fn delivery_error(&self, err: RequestError) -> MagnetizeError {
+        MagnetizeError::Notification(redact_token(&err.to_string(), &self.token))
     }
 }
 
 #[async_trait]
 impl Notifier for TelegramNotifier {
     async fn notify(&self, notification: Notification) -> Result<()> {
+        // Raw fields are bounded *before* escaping, so the rendered HTML never
+        // needs post-hoc truncation (which would slice tags/entities).
         let (text, document) = match notification {
             Notification::DownloadStarted { name, urls, .. } => (
                 format!(
                     "⬇️ <b>{}</b>\n{}",
-                    ui::escape_html(&name),
+                    ui::truncate_escaped(&name, NOTIFY_NAME_LIMIT),
                     urls.iter()
                         .map(|u| ui::escape_html(u))
                         .collect::<Vec<_>>()
@@ -67,8 +84,8 @@ impl Notifier for TelegramNotifier {
             Notification::DownloadFailed { name, reason, .. } => (
                 format!(
                     "❌ <b>{}</b> failed:\n{}",
-                    ui::escape_html(&name),
-                    ui::escape_html(&reason)
+                    ui::truncate_escaped(&name, NOTIFY_NAME_LIMIT),
+                    ui::truncate_escaped(&reason, ERROR_SENTENCE_LIMIT)
                 ),
                 None,
             ),
@@ -80,29 +97,41 @@ impl Notifier for TelegramNotifier {
             } => (
                 format!(
                     "🧲 <b>{}</b> is ready to seed!\n\n<code>{}</code>",
-                    ui::escape_html(&name),
-                    ui::escape_html(&magnet_link)
+                    ui::truncate_escaped(&name, NOTIFY_NAME_LIMIT),
+                    ui::truncate_escaped(&magnet_link, CAPTION_MAGNET_LIMIT)
                 ),
                 Some(torrent_path),
             ),
         };
-        let text = ui::truncate(&text, ui::MESSAGE_LIMIT);
+        // Every allowed chat is attempted; one dead recipient must not
+        // suppress the others. The last delivery error (if any) is returned.
+        let mut last_error = None;
         for chat_id in &self.chat_ids {
             if let Some(path) = &document {
-                if path.exists() {
-                    self.bot
+                if tokio::fs::try_exists(path).await.unwrap_or(false) {
+                    if let Err(err) = self
+                        .bot
                         .send_document(*chat_id, InputFile::file(path))
                         .await
-                        .map_err(Self::delivery_error)?;
+                    {
+                        last_error = Some(Self::delivery_error(&self, err));
+                        continue;
+                    }
                 }
             }
-            self.bot
+            if let Err(err) = self
+                .bot
                 .send_message(*chat_id, text.clone())
                 .parse_mode(ParseMode::Html)
                 .await
-                .map_err(Self::delivery_error)?;
+            {
+                last_error = Some(Self::delivery_error(&self, err));
+            }
         }
-        Ok(())
+        match last_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -133,7 +162,6 @@ async fn render(
 ) -> ResponseResult<()> {
     match response {
         BotResponse::Send { text, keyboard } => {
-            let text = ui::truncate(&text, ui::MESSAGE_LIMIT);
             let markup = keyboard.as_ref().map(inline_markup);
             match source.and_then(MaybeInaccessibleMessage::regular_message) {
                 Some(message) => {
@@ -160,7 +188,7 @@ async fn render(
         }
         BotResponse::Document { path, caption } => {
             bot.send_document(chat_id, InputFile::file(path))
-                .caption(ui::truncate(&caption, ui::CAPTION_LIMIT))
+                .caption(caption)
                 .parse_mode(ParseMode::Html)
                 .await?;
         }
@@ -170,12 +198,7 @@ async fn render(
     Ok(())
 }
 
-async fn handle_message(
-    bot: Bot,
-    core: Arc<BotCore>,
-    _chat_id: ChatId,
-    msg: Message,
-) -> ResponseResult<()> {
+async fn handle_message(bot: Bot, core: Arc<BotCore>, msg: Message) -> ResponseResult<()> {
     let Some(text) = msg.text() else {
         return Ok(());
     };
@@ -186,16 +209,24 @@ async fn handle_message(
     render(&bot, msg.chat.id, response, None).await
 }
 
-async fn handle_callback(
-    bot: Bot,
-    core: Arc<BotCore>,
-    chat_id: ChatId,
-    query: CallbackQuery,
-) -> ResponseResult<()> {
+async fn handle_callback(bot: Bot, core: Arc<BotCore>, query: CallbackQuery) -> ResponseResult<()> {
+    // Zero-trust: authorization runs BEFORE inspecting the payload or calling
+    // any Telegram API (not even the callback answer), so an intruder never
+    // gets the bot to confirm its presence.
+    let Ok(user_id) = i64::try_from(query.from.id.0) else {
+        return Ok(());
+    };
+    if !core.is_allowed(user_id) {
+        return Ok(());
+    }
     let Some(data) = query.data.as_deref() else {
         return bot.answer_callback_query(query.id).await.map(|_| ());
     };
-    let response = core.on_callback(query.from.id.0 as i64, data).await;
+    let response = core.on_callback(user_id, data).await;
+    if matches!(response, BotResponse::Ignore) {
+        // Silent drop: no answer, no toast, no API call at all.
+        return Ok(());
+    }
     // Answer first so the client-side spinner stops; a toast rides along.
     match &response {
         BotResponse::Toast(text) => {
@@ -204,11 +235,17 @@ async fn handle_callback(
                 .show_alert(true)
                 .await?;
         }
-        // `Ignore` (unauthorized) is still answered — just without a toast.
         _ => {
             bot.answer_callback_query(query.id.clone()).await?;
         }
     }
+    // The reply targets the message the callback came from when accessible;
+    // otherwise it falls back to the sender's private-chat id.
+    let chat_id = query
+        .message
+        .as_ref()
+        .map(|message| message.chat().id)
+        .unwrap_or_else(|| ChatId(user_id));
     match response {
         BotResponse::Toast(_) | BotResponse::Ignore => {}
         other => render(&bot, chat_id, other, query.message.as_ref()).await?,
@@ -217,14 +254,17 @@ async fn handle_callback(
 }
 
 /// Builds, wires, and dispatches the update stream until Ctrl-C.
-pub async fn run_dispatcher(bot: Bot, core: Arc<BotCore>, chat_id: ChatId) {
+pub async fn run_dispatcher(bot: Bot, core: Arc<BotCore>) {
     Dispatcher::builder(
         bot.clone(),
         entry()
             .branch(Update::filter_message().endpoint(handle_message))
             .branch(Update::filter_callback_query().endpoint(handle_callback)),
     )
-    .dependencies(deps![Arc::clone(&core), chat_id])
+    .error_handler(Arc::new(TolerantErrorHandler {
+        token: bot.token().to_owned(),
+    }))
+    .dependencies(dptree::deps![Arc::clone(&core)])
     .enable_ctrlc_handler()
     .build()
     .dispatch()

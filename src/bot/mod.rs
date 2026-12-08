@@ -7,6 +7,7 @@
 //! [`Notifier`] bridge that pushes lifecycle events back into the chat.
 
 mod callback;
+mod errors;
 mod keyboard;
 mod parser;
 mod ui;
@@ -28,6 +29,12 @@ use crate::{
 
 /// Telegram's alert-toast character limit.
 const TOAST_LIMIT: usize = 200;
+/// Escaped-width budget for the magnet URI inside a document caption, so
+/// `🧲 <b>{name}</b>\n\n<code>{magnet}</code>` stays under Telegram's
+/// 1024-character caption limit (name bounded by [`ui::NAME_LIMIT`]).
+const CAPTION_MAGNET_LIMIT: usize = 800;
+/// Escaped-width budget for rendered error sentences shown to the user.
+const ERROR_SENTENCE_LIMIT: usize = 600;
 
 /// What the bot wants Telegram to do with a reply; rendered by `wire`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +50,8 @@ pub enum BotResponse {
     /// Upload the generated `.torrent` file with an HTML caption.
     Document { path: PathBuf, caption: String },
     /// Do nothing: produced for unauthorized senders so the bot never leaks
-    /// its presence (messages drop silently; callbacks are still answered).
+    /// its presence — messages and callbacks are dropped silently before any
+    /// command dispatch or Telegram API call.
     Ignore,
 }
 
@@ -100,7 +108,7 @@ impl BotCore {
             _ if head.starts_with('/') => BotResponse::Send {
                 text: format!(
                     "🤷 Unknown command <code>{}</code> — try /help.",
-                    ui::escape_html(&command)
+                    ui::truncate_escaped(&command, TOAST_LIMIT)
                 ),
                 keyboard: None,
             },
@@ -135,7 +143,7 @@ impl BotCore {
     async fn add(&self, args: &str) -> BotResponse {
         match parser::parse_add(args) {
             Err(err) => BotResponse::Send {
-                text: format!("⚠️ {}", ui::escape_html(&err)),
+                text: format!("⚠️ {}", ui::truncate_escaped(&err, ERROR_SENTENCE_LIMIT)),
                 keyboard: None,
             },
             Ok(request) => match self
@@ -148,7 +156,10 @@ impl BotCore {
                     keyboard: Some(job_keyboard(&job)),
                 },
                 Err(err) => BotResponse::Send {
-                    text: format!("⚠️ {}", ui::escape_html(&err.to_string())),
+                    text: format!(
+                        "⚠️ {}",
+                        ui::truncate_escaped(&err.to_string(), ERROR_SENTENCE_LIMIT)
+                    ),
                     keyboard: None,
                 },
             },
@@ -185,14 +196,19 @@ impl BotCore {
     async fn magnet(&self, job_id: JobId) -> BotResponse {
         match self.manager.get_job(job_id).await {
             Some(job) => match (&job.torrent_path, &job.magnet_link) {
-                (Some(path), Some(magnet)) if path.exists() => BotResponse::Document {
-                    path: path.clone(),
-                    caption: format!(
-                        "🧲 <b>{}</b>\n\n<code>{}</code>",
-                        ui::escape_html(&job.name),
-                        ui::escape_html(magnet)
-                    ),
-                },
+                // Async existence probe: never block the runtime on a stat.
+                (Some(path), Some(magnet))
+                    if tokio::fs::try_exists(path).await.unwrap_or(false) =>
+                {
+                    BotResponse::Document {
+                        path: path.clone(),
+                        caption: format!(
+                            "🧲 <b>{}</b>\n\n<code>{}</code>",
+                            ui::truncate_escaped(&job.name, ui::NAME_LIMIT),
+                            ui::truncate_escaped(magnet, CAPTION_MAGNET_LIMIT)
+                        ),
+                    }
+                }
                 _ => toast("🧲 No torrent file yet"),
             },
             None => toast("🤷 Job not found"),
@@ -202,7 +218,10 @@ impl BotCore {
     async fn prompt_delete(&self, job_id: JobId) -> BotResponse {
         match self.manager.get_job(job_id).await {
             Some(job) => BotResponse::Send {
-                text: format!("🗑 Delete <b>{}</b>?", ui::escape_html(&job.name)),
+                text: format!(
+                    "🗑 Delete <b>{}</b>?",
+                    ui::truncate_escaped(&job.name, ui::NAME_LIMIT)
+                ),
                 keyboard: Some(delete_keyboard(job_id)),
             },
             None => toast("🤷 Job not found"),
@@ -219,7 +238,10 @@ impl BotCore {
         match self.manager.delete(job_id, delete_local_data).await {
             Ok(()) => BotResponse::Send {
                 text: match name {
-                    Some(name) => format!("🗑 Deleted <b>{}</b>{scope}", ui::escape_html(&name)),
+                    Some(name) => format!(
+                        "🗑 Deleted <b>{}</b>{scope}",
+                        ui::truncate_escaped(&name, ui::NAME_LIMIT)
+                    ),
                     None => format!("🗑 Deleted job <code>{job_id}</code>{scope}"),
                 },
                 keyboard: None,

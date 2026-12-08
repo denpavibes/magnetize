@@ -1,11 +1,17 @@
 //! [`JobManager`]: concurrency-bounded orchestration of download jobs.
 //!
-//! Owns the in-memory job table, the per-job `CancellationToken` map, the
-//! semaphore bounding concurrent pipelines, and the persistence policy.
-//! Worker execution lives in [`pipeline`]; pause/resume/delete in [`controls`].
-//! Lock guards are never held across `.await` points.
+//! Owns the in-memory job table, the per-job worker-run registry (a
+//! monotonic generation plus a `CancellationToken` each), the semaphore
+//! bounding concurrent pipelines, and the persistence policy. Worker
+//! execution lives in [`pipeline`]; pause/resume/delete in [`controls`];
+//! record transitions and run bookkeeping in [`transitions`]. Lock guards
+//! are never held across `.await` points, and `persist` serializes its
+//! snapshot + save so a late worker write cannot resurrect a deleted job.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::AtomicU64},
+};
 
 use chrono::Utc;
 use tokio::sync::{RwLock, Semaphore};
@@ -14,17 +20,15 @@ use uuid::Uuid;
 
 use crate::{
     config::{DownloadConfig, PathsConfig},
-    domain::{
-        DiskSpace, DownloadProgress, JobId, JobPhase, JobRecord, Notification, TorrentArtifact,
-        TorrentStatus,
-    },
-    error::{MagnetizeError, Result},
+    domain::{DiskSpace, JobId, JobPhase, JobRecord, TorrentStatus},
+    error::Result,
     traits::{Downloader, Notifier, StateStore, TorrentBuilder, TorrentEngine},
 };
 
 mod controls;
 mod input;
 mod pipeline;
+mod transitions;
 
 use input::{derive_name, validate_output_name, validate_urls};
 
@@ -46,6 +50,19 @@ pub struct StatusSnapshot {
     pub disk: Option<DiskSpace>,
 }
 
+/// The shared mutable job state: the record table plus one active worker run
+/// per job, guarded by a single lock so transitions and deletions serialize.
+pub(crate) struct JobTable {
+    pub(crate) jobs: HashMap<JobId, JobRecord>,
+    pub(crate) runs: HashMap<JobId, Run>,
+}
+
+/// One worker execution for a single job.
+pub(crate) struct Run {
+    pub(crate) generation: u64,
+    pub(crate) token: CancellationToken,
+}
+
 /// Cloneable handle around the shared job table and the I/O trait objects.
 #[derive(Clone)]
 pub struct JobManager {
@@ -59,8 +76,9 @@ pub struct JobManager {
     peer_port: u16,
     public_ip: Option<String>,
     semaphore: Arc<Semaphore>,
-    jobs: Arc<RwLock<HashMap<JobId, JobRecord>>>,
-    tokens: Arc<RwLock<HashMap<JobId, CancellationToken>>>,
+    table: Arc<RwLock<JobTable>>,
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
+    next_generation: Arc<AtomicU64>,
 }
 
 impl JobManager {
@@ -84,8 +102,12 @@ impl JobManager {
             peer_port: config.peer_port,
             public_ip: config.public_ip,
             semaphore: Arc::new(Semaphore::new(permits)),
-            jobs: Arc::new(RwLock::new(HashMap::new())),
-            tokens: Arc::new(RwLock::new(HashMap::new())),
+            table: Arc::new(RwLock::new(JobTable {
+                jobs: HashMap::new(),
+                runs: HashMap::new(),
+            })),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            next_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -97,7 +119,7 @@ impl JobManager {
         let now = Utc::now();
         let mut changed = false;
         {
-            let mut jobs = self.jobs.write().await;
+            let mut table = self.table.write().await;
             for mut record in records {
                 if matches!(
                     record.phase,
@@ -107,7 +129,7 @@ impl JobManager {
                     record.updated_at = now;
                     changed = true;
                 }
-                jobs.insert(record.id, record);
+                table.jobs.insert(record.id, record);
             }
         }
         if changed {
@@ -144,24 +166,20 @@ impl JobManager {
             created_at: now,
             updated_at: now,
         };
-        {
-            self.jobs.write().await.insert(id, record.clone());
-            self.tokens
-                .write()
-                .await
-                .insert(id, CancellationToken::new());
-        }
+        let (generation, token) = self.register_run(id).await;
+        self.table.write().await.jobs.insert(id, record.clone());
         if let Err(err) = self.persist().await {
-            self.jobs.write().await.remove(&id);
-            self.tokens.write().await.remove(&id);
+            let mut table = self.table.write().await;
+            table.jobs.remove(&id);
+            table.runs.remove(&id);
             return Err(err);
         }
-        tokio::spawn(pipeline::run(self.clone(), id));
+        tokio::spawn(pipeline::run(self.clone(), id, generation, token));
         Ok(record)
     }
 
     pub async fn get_job(&self, job_id: JobId) -> Option<JobRecord> {
-        self.jobs.read().await.get(&job_id).cloned()
+        self.table.read().await.jobs.get(&job_id).cloned()
     }
 
     /// All jobs ordered by creation time.
@@ -170,17 +188,21 @@ impl JobManager {
     }
 
     /// Joins the job table with a live Transmission listing (errors captured
-    /// as text) and a free-disk probe of `downloads_dir`.
+    /// as text) and a free-disk probe of `downloads_dir` (off the async
+    /// runtime, since `statvfs` blocks).
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let jobs = self.sorted_jobs().await;
         let (torrents, torrents_error) = match self.engine.list_torrents().await {
             Ok(torrents) => (torrents, None),
             Err(err) => (Vec::new(), Some(err.to_string())),
         };
-        let disk = self
-            .downloader
-            .available_space(&self.paths.downloads_dir)
-            .ok();
+        let downloader = Arc::clone(&self.downloader);
+        let downloads_dir = self.paths.downloads_dir.clone();
+        let disk =
+            tokio::task::spawn_blocking(move || downloader.available_space(&downloads_dir).ok())
+                .await
+                .ok()
+                .flatten();
         StatusSnapshot {
             jobs,
             torrents,
@@ -192,21 +214,22 @@ impl JobManager {
     /// Cancels every active worker token so in-flight pipelines unwind at
     /// their next cancellation checkpoint (graceful shutdown).
     pub async fn shutdown(&self) {
-        for token in self.tokens.write().await.values() {
-            token.cancel();
+        let table = self.table.write().await;
+        for run in table.runs.values() {
+            run.token.cancel();
         }
     }
 
     // ---- crate-internal helpers shared with `pipeline` and `controls` ----
 
-    pub(crate) async fn token_for(&self, job_id: JobId) -> Option<CancellationToken> {
-        self.tokens.read().await.get(&job_id).cloned()
-    }
-
     /// Snapshots the whole job table (sorted by creation time) and saves it.
+    /// Serialized by `persist_lock` so concurrent saves can never land
+    /// out of order and resurrect a deleted record in `state.json`.
     pub(crate) async fn persist(&self) -> Result<()> {
+        let _guard = self.persist_lock.lock().await;
         let jobs = {
-            let mut jobs: Vec<JobRecord> = self.jobs.read().await.values().cloned().collect();
+            let table = self.table.read().await;
+            let mut jobs: Vec<JobRecord> = table.jobs.values().cloned().collect();
             jobs.sort_by_key(|job| job.created_at);
             jobs
         };
@@ -214,87 +237,9 @@ impl JobManager {
     }
 
     async fn sorted_jobs(&self) -> Vec<JobRecord> {
-        let mut jobs: Vec<JobRecord> = self.jobs.read().await.values().cloned().collect();
+        let table = self.table.read().await;
+        let mut jobs: Vec<JobRecord> = table.jobs.values().cloned().collect();
         jobs.sort_by_key(|job| job.created_at);
         jobs
-    }
-
-    /// Transitions a job's phase, clearing a stale error on non-failure
-    /// phases. Returns `None` when the job was deleted mid-flight.
-    pub(crate) async fn set_phase(&self, job_id: JobId, phase: JobPhase) -> Option<JobRecord> {
-        let mut jobs = self.jobs.write().await;
-        let job = jobs.get_mut(&job_id)?;
-        job.phase = phase;
-        if !matches!(phase, JobPhase::Failed) {
-            job.error = None;
-        }
-        job.updated_at = Utc::now();
-        Some(job.clone())
-    }
-
-    /// Marks a job as hashing, optionally renaming it to the finalized
-    /// payload's file name once the download completed.
-    pub(crate) async fn begin_hashing(
-        &self,
-        job_id: JobId,
-        new_name: Option<&str>,
-    ) -> Option<JobRecord> {
-        let mut jobs = self.jobs.write().await;
-        let job = jobs.get_mut(&job_id)?;
-        if let Some(name) = new_name {
-            job.name = name.to_owned();
-        }
-        job.phase = JobPhase::Hashing;
-        job.error = None;
-        job.updated_at = Utc::now();
-        Some(job.clone())
-    }
-
-    pub(crate) async fn mark_failed(&self, job_id: JobId, reason: String) -> Option<JobRecord> {
-        let mut jobs = self.jobs.write().await;
-        let job = jobs.get_mut(&job_id)?;
-        job.phase = JobPhase::Failed;
-        job.error = Some(reason);
-        job.updated_at = Utc::now();
-        Some(job.clone())
-    }
-
-    pub(crate) async fn mark_seeded(
-        &self,
-        job_id: JobId,
-        artifact: &TorrentArtifact,
-    ) -> Option<JobRecord> {
-        let mut jobs = self.jobs.write().await;
-        let job = jobs.get_mut(&job_id)?;
-        job.phase = JobPhase::Seeding;
-        job.info_hash = Some(artifact.info_hash.clone());
-        job.torrent_path = Some(artifact.torrent_path.clone());
-        job.magnet_link = Some(artifact.magnet_link.clone());
-        job.error = None;
-        job.updated_at = Utc::now();
-        Some(job.clone())
-    }
-
-    /// Folds downloader progress into the in-memory record (no persist; the
-    /// next phase transition writes state).
-    pub(crate) async fn apply_progress(&self, job_id: JobId, progress: &DownloadProgress) {
-        let mut jobs = self.jobs.write().await;
-        if let Some(job) = jobs.get_mut(&job_id) {
-            job.downloaded_bytes = progress.downloaded_bytes;
-            if progress.total_bytes.is_some() {
-                job.total_bytes = progress.total_bytes;
-            }
-        }
-    }
-
-    /// Best-effort notification: delivery failures are logged, never fatal.
-    pub(crate) async fn notify(&self, notification: Notification) {
-        if let Err(err) = self.notifier.notify(notification).await {
-            tracing::warn!(%err, "notification delivery failed");
-        }
-    }
-
-    pub(crate) fn not_found(job_id: JobId) -> MagnetizeError {
-        MagnetizeError::NotFound(job_id.simple().to_string())
     }
 }
