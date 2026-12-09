@@ -617,6 +617,16 @@ impl Harness {
         Self::assemble(2, Arc::new(ScriptedBuilder::ok()), false, downloader)
     }
 
+    /// As [`Harness::build_with_downloader`], but with an explicit builder and
+    /// concurrency cap, for tests that need to drive both knobs at once.
+    pub fn build_with_parts(
+        downloader: Arc<dyn Downloader>,
+        builder: Arc<dyn TorrentBuilder>,
+        max_concurrent: usize,
+    ) -> Self {
+        Self::assemble(max_concurrent, builder, false, downloader)
+    }
+
     /// Shared wiring: fresh temp dirs, in-memory store, engine, notifier, and
     /// the [`JobManager`] under test.
     fn assemble(

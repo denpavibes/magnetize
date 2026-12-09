@@ -11,14 +11,15 @@ use common::{
     record, torrent_status, wait_phase,
 };
 use magnetize::{
-    domain::{JobPhase, Notification, TorrentArtifact},
+    domain::{DiskSpace, DownloadProgress, JobPhase, Notification, TorrentArtifact},
     error::{MagnetizeError, Result},
-    traits::{StateStore, TorrentBuilder},
+    traits::{Downloader, StateStore, TorrentBuilder},
 };
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn success(name: &str, progress: bool) -> Outcome {
@@ -510,6 +511,9 @@ struct GatedBuilder {
     entered: mpsc::Sender<()>,
     built: mpsc::Sender<()>,
     release: Arc<Notify>,
+    /// When set, `build` fails with this reason after the gate releases —
+    /// exercising a deleted job whose hashing run fails before `add_torrent`.
+    fail: Option<String>,
 }
 
 #[async_trait]
@@ -524,6 +528,9 @@ impl TorrentBuilder for GatedBuilder {
     ) -> Result<TorrentArtifact> {
         let _ = self.entered.send(()).await;
         self.release.notified().await;
+        if let Some(reason) = &self.fail {
+            return Err(MagnetizeError::Torrent(reason.clone()));
+        }
         let info_hash = Uuid::new_v4().simple().to_string();
         let payload_name = payload_path
             .file_name()
@@ -556,6 +563,7 @@ async fn delete_during_torrent_build_unlinks_the_orphan() {
             entered: entered_tx,
             built: built_tx,
             release: Arc::clone(&release),
+            fail: None,
         }),
         None,
         false,
@@ -569,17 +577,26 @@ async fn delete_during_torrent_build_unlinks_the_orphan() {
     release.notify_one();
     built_rx.recv().await.expect("builder wrote the .torrent");
 
-    // The pre-add cancel guard must unlink the file the stale run wrote.
+    // The unwinding run must unlink the `.torrent` file it wrote and discard
+    // the finalized payload its deleted job can no longer seed.
+    let payload = h.downloads_dir().join("ghosted.bin");
     let mut cleaned = false;
     for _ in 0..200 {
         let entries = std::fs::read_dir(h.torrents_dir()).expect("readable torrents dir");
-        if entries.count() == 0 {
+        if entries.count() == 0 && !payload.exists() {
             cleaned = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(cleaned, "the cancelled run orphaned a .torrent file");
+    assert!(
+        cleaned,
+        "the cancelled run orphaned a .torrent file or payload"
+    );
+    assert!(
+        !payload.exists(),
+        "the orphaned payload was discarded with the job"
+    );
     // The stale run never reached `add_torrent`, and the delete stuck.
     assert_eq!(h.engine.torrent_count(), 0);
     assert!(!h.engine.calls().iter().any(|call| call == "add"));
@@ -823,4 +840,193 @@ async fn finalization_race_guard_refuses_payload_outside_downloads() {
     // Defense in depth: a payload outside `downloads_dir` is refused.
     assert!(outside.exists(), "guard removed a payload it should refuse");
     assert_eq!(dl.cleanup_calls().len(), 1);
+}
+
+/// Downloader that parks inside `download_job` until released, then fails
+/// with a non-`Cancelled` error — reproducing a delete that races an
+/// unwinding failure, where `delete` itself only cleans idle phases and the
+/// pipeline's `Err` arm owns the staging cleanup.
+struct FailGateDownloader {
+    entered: mpsc::Sender<()>,
+    release: Arc<Notify>,
+    cleanups: Mutex<Vec<CleanupCall>>,
+}
+
+impl FailGateDownloader {
+    /// Every `cleanup_staging` invocation recorded so far.
+    fn cleanup_calls(&self) -> Vec<CleanupCall> {
+        self.cleanups.lock().expect("cleanup lock").clone()
+    }
+}
+
+#[async_trait]
+impl Downloader for FailGateDownloader {
+    async fn download_job(
+        &self,
+        _urls: &[String],
+        _staging_dir: &Path,
+        _downloads_dir: &Path,
+        _output_name: Option<&str>,
+        _cancel: CancellationToken,
+        _progress_tx: mpsc::Sender<DownloadProgress>,
+    ) -> Result<PathBuf> {
+        let _ = self.entered.send(()).await;
+        self.release.notified().await;
+        Err(MagnetizeError::Http("connection dropped".to_owned()))
+    }
+
+    async fn cleanup_staging(
+        &self,
+        urls: &[String],
+        _staging_dir: &Path,
+        output_name: Option<&str>,
+    ) -> Result<()> {
+        self.cleanups
+            .lock()
+            .expect("cleanup lock")
+            .push(CleanupCall {
+                urls: urls.to_vec(),
+                output_name: output_name.map(str::to_owned),
+            });
+        Ok(())
+    }
+
+    fn available_space(&self, _path: &Path) -> Result<DiskSpace> {
+        Ok(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        })
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_downloading_job_whose_download_fails_cleans_staging() {
+    let (entered_tx, mut entered_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let dl = Arc::new(FailGateDownloader {
+        entered: entered_tx,
+        release: Arc::clone(&release),
+        cleanups: Mutex::new(Vec::new()),
+    });
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h
+        .manager
+        .enqueue(vec![url("failgate")], None)
+        .await
+        .unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+
+    // Delete while parked, then let the downloader fail with a non-`Cancelled`
+    // error: `delete` only cleans idle phases, so the unwinding worker owns
+    // the staging cleanup.
+    h.manager.delete(job.id, false).await.unwrap();
+    release.notify_one();
+
+    let mut cleaned = false;
+    for _ in 0..200 {
+        if !dl.cleanup_calls().is_empty() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleaned, "the failing worker cleaned staging");
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("failgate")],
+            output_name: None,
+        }]
+    );
+    // The failure never resurrected the deleted job.
+    assert!(h.manager.get_job(job.id).await.is_none());
+    assert!(h.store.load().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deleting_a_hashing_job_whose_build_fails_discards_the_payload() {
+    let (entered_tx, mut entered_rx) = mpsc::channel(1);
+    let (built_tx, _built_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let dl = Arc::new(ScriptedDownloader::new(
+        vec![success("hashfail", false)],
+        None,
+    ));
+    let h = Harness::build_with_parts(
+        dl.clone(),
+        Arc::new(GatedBuilder {
+            entered: entered_tx,
+            built: built_tx,
+            release: Arc::clone(&release),
+            fail: Some("piece walk died".to_owned()),
+        }),
+        2,
+    );
+    let job = h
+        .manager
+        .enqueue(vec![url("hashfail")], None)
+        .await
+        .unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Hashing).await;
+    entered_rx.recv().await.expect("builder parked in build");
+
+    // Delete while parked, then let `build` fail: no artifact or hash exists
+    // yet, so the unwinding worker must discard the finalized payload and
+    // the staging root on its way out.
+    h.manager.delete(job.id, false).await.unwrap();
+    release.notify_one();
+
+    let payload = h.downloads_dir().join("hashfail.bin");
+    let mut cleaned = false;
+    for _ in 0..200 {
+        if !dl.cleanup_calls().is_empty() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleaned, "the unwinding worker cleaned staging");
+    assert!(!payload.exists(), "the orphaned payload was discarded");
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("hashfail")],
+            output_name: None,
+        }]
+    );
+    assert!(h.manager.get_job(job.id).await.is_none());
+    assert!(!h.engine.calls().iter().any(|call| call == "add"));
+}
+
+#[tokio::test]
+async fn deleting_a_queued_job_cleans_staging() {
+    let dl = Arc::new(ScriptedDownloader::new(vec![Outcome::CancelGate], None));
+    let h = Harness::build_with_parts(dl.clone(), Arc::new(ScriptedBuilder::ok()), 1);
+    let first = h.manager.enqueue(vec![url("first")], None).await.unwrap();
+    wait_phase(&h.manager, first.id, JobPhase::Downloading).await;
+    let second = h.manager.enqueue(vec![url("second")], None).await.unwrap();
+    // The single-slot cap holds job two in `Queued` behind a parked worker.
+    assert_eq!(
+        h.manager.get_job(second.id).await.unwrap().phase,
+        JobPhase::Queued
+    );
+
+    // A `Queued` delete is an idle-phase delete: `delete` itself reclaims the
+    // staging root synchronously, since the parked worker never runs the
+    // pipeline to clean up after itself.
+    h.manager.delete(second.id, false).await.unwrap();
+    assert!(h.manager.get_job(second.id).await.is_none());
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("second")],
+            output_name: None,
+        }]
+    );
+    // The cap-holder is still downloading.
+    assert_eq!(
+        h.manager.get_job(first.id).await.unwrap().phase,
+        JobPhase::Downloading
+    );
 }

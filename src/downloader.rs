@@ -15,7 +15,7 @@ mod staging;
 mod transfer;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -152,13 +152,10 @@ impl Downloader for HttpDownloader {
 
 /// Recursively removes a job's staging root, tolerating a root that is
 /// already gone so cleanup is safely idempotent. Defense in depth: the root
-/// must be a strict child of `staging_dir`, so a degenerate computation
-/// could never delete the staging directory itself.
+/// must be a single direct child of `staging_dir`, so a degenerate computation
+/// could never delete the staging directory itself or a lexical `..` alias.
 async fn remove_job_root(staging_dir: &Path, job_root: &Path) -> Result<()> {
-    let strict_child = job_root != staging_dir
-        && job_root.starts_with(staging_dir)
-        && job_root.file_name().is_some();
-    if !strict_child {
+    if !is_direct_child(staging_dir, job_root) {
         return Err(MagnetizeError::InvalidInput(format!(
             "staging root '{}' is not a direct child of '{}'",
             job_root.display(),
@@ -170,6 +167,18 @@ async fn remove_job_root(staging_dir: &Path, job_root: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(MagnetizeError::io(job_root, err)),
     }
+}
+
+/// True when `candidate` is exactly one `Normal` component below `parent`.
+/// `strip_prefix` is purely lexical, so `parent` itself, `parent/.`,
+/// `parent/..`, `parent/../sibling`, and `parent/sub/..` must all be
+/// rejected: only a single literal child name is a safe removal target.
+fn is_direct_child(parent: &Path, candidate: &Path) -> bool {
+    let Ok(rest) = candidate.strip_prefix(parent) else {
+        return false;
+    };
+    let mut components = rest.components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 /// Deterministically disambiguates duplicate filenames within one job by
@@ -236,5 +245,26 @@ mod tests {
         std::fs::write(root.join("nested/0.part"), b"x").expect("part");
         remove_job_root(dir.path(), &root).await.expect("removed");
         assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn remove_job_root_rejects_dotdot_traversals() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let base = dir.path();
+        // Every lexical alias of the parent or a sibling must be refused
+        // before any filesystem mutation happens.
+        for candidate in [
+            base.to_path_buf(),
+            base.join("."),
+            base.join(".."),
+            base.join("../sibling"),
+            base.join("sub/.."),
+        ] {
+            let err = remove_job_root(base, &candidate).await.unwrap_err();
+            assert!(
+                matches!(err, MagnetizeError::InvalidInput(_)),
+                "{candidate:?}"
+            );
+        }
     }
 }

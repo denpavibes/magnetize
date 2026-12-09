@@ -4,17 +4,23 @@
 //! transition is guarded by the worker's run generation, so a stale worker
 //! (paused, resumed, or deleted underneath it) can never clobber newer state.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::JobManager;
+use super::cleanup::orphan_cleanup;
 use crate::domain::{JobId, JobPhase, JobRecord, Notification, TorrentArtifact};
 use crate::error::MagnetizeError;
 
 /// Progress messages buffered between the downloader and the job table.
 const PROGRESS_BUFFER: usize = 64;
+
+/// A failed `hash_and_seed` handoff: the error plus the artifact and hash the
+/// run had already created (each `Some` once the step that produces it has
+/// succeeded), so the deleted-job cleanup knows exactly what to undo.
+type SeedFailure = (MagnetizeError, Option<TorrentArtifact>, Option<String>);
 
 /// Worker entrypoint for one run: waits for a concurrency slot (racing the
 /// run's own token so cancelling a queued job exits immediately), executes
@@ -107,7 +113,15 @@ async fn execute(manager: JobManager, job_id: JobId, generation: u64, token: Can
                 manager.cleanup_staging_for(&job.urls, output_name).await;
             }
         }
-        Err(err) => fail(manager, job_id, generation, err.to_string()).await,
+        Err(err) => {
+            fail(&manager, job_id, generation, err.to_string()).await;
+            // A non-`Cancelled` failure on a job deleted underneath: `fail`
+            // found no record to mark, so this worker owns the staging
+            // cleanup that keeps `.part` files from leaking.
+            if manager.get_job(job_id).await.is_none() {
+                manager.cleanup_staging_for(&job.urls, output_name).await;
+            }
+        }
     }
 }
 
@@ -137,8 +151,8 @@ async fn hash_and_seed(
         return;
     }
 
-    let seeded = async {
-        let artifact = manager
+    let seeded: Result<(TorrentArtifact, String), SeedFailure> = async {
+        let built = manager
             .builder
             .build(
                 &payload,
@@ -147,29 +161,37 @@ async fn hash_and_seed(
                 manager.public_ip.as_deref(),
                 manager.peer_port,
             )
-            .await?;
+            .await;
+        let artifact = match built {
+            Ok(artifact) => artifact,
+            Err(err) => return Err((err, None, None)),
+        };
         // The job may have been deleted or resumed while the builder ran:
-        // unlink the freshly written `.torrent` and bail before
-        // `add_torrent`, so neither the daemon nor `torrents_dir` keeps an
-        // orphan (a stale `mark_failed` is a no-op — the run entry is gone
-        // or carries a newer generation). A deleted job also orphaned its
-        // finalized payload in `downloads_dir`.
+        // bail before `add_torrent` so neither the daemon nor `torrents_dir`
+        // keeps an orphan (a stale `mark_failed` is a no-op — the run entry
+        // is gone or carries a newer generation).
         if !manager.is_current_run(job_id, generation).await {
-            discard_torrent_file(&artifact.torrent_path).await;
-            manager
-                .orphan_if_deleted(job_id, &payload, urls, output_name)
-                .await;
-            return Err(MagnetizeError::Cancelled);
+            return Err((MagnetizeError::Cancelled, Some(artifact), None));
         }
-        let bytes = tokio::fs::read(&artifact.torrent_path)
-            .await
-            .map_err(|err| MagnetizeError::io(&artifact.torrent_path, err))?;
-        let hash = manager
+        let torrent_path = artifact.torrent_path.clone();
+        let bytes = match tokio::fs::read(&torrent_path).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Err((MagnetizeError::io(&torrent_path, err), Some(artifact), None));
+            }
+        };
+        let hash = match manager
             .engine
             .add_torrent(&bytes, &manager.paths.downloads_dir)
-            .await?;
-        manager.engine.verify_torrent(&hash).await?;
-        Ok::<(TorrentArtifact, String), MagnetizeError>((artifact, hash))
+            .await
+        {
+            Ok(hash) => hash,
+            Err(err) => return Err((err, Some(artifact), None)),
+        };
+        if let Err(err) = manager.engine.verify_torrent(&hash).await {
+            return Err((err, Some(artifact), Some(hash)));
+        }
+        Ok((artifact, hash))
     }
     .await;
 
@@ -195,34 +217,28 @@ async fn hash_and_seed(
                 None => orphan_cleanup(&manager, &hash, &artifact).await,
             }
         }
-        Err(err) => fail(manager, job_id, generation, err.to_string()).await,
-    }
-}
-
-/// Best-effort removal of a torrent whose job was deleted mid-hash: drop it
-/// from the daemon and unlink the `.torrent`, logging (never failing) on
-/// cleanup errors.
-async fn orphan_cleanup(manager: &JobManager, hash: &str, artifact: &TorrentArtifact) {
-    if let Err(err) = manager.engine.remove_torrent(hash, true).await {
-        tracing::warn!(%err, %hash, "orphaned torrent removal failed");
-    }
-    discard_torrent_file(&artifact.torrent_path).await;
-}
-
-/// Best-effort unlink of a `.torrent` whose job is gone (deleted mid-build or
-/// resumed out from under a stale run): tolerates `ErrorKind::NotFound` and
-/// only logs other failures — cleanup must never turn a cancel into an error.
-async fn discard_torrent_file(path: &Path) {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            tracing::warn!(%err, path = %path.display(), "orphaned .torrent unlink failed");
+        // A failed handoff: settle the record first (a no-op when the run is
+        // stale), then — only when the job was deleted underneath — undo
+        // whatever the run had already created.
+        Err((err, artifact, hash)) => {
+            fail(&manager, job_id, generation, err.to_string()).await;
+            if manager.get_job(job_id).await.is_none() {
+                manager
+                    .cleanup_deleted_hash_run(
+                        job_id,
+                        &payload,
+                        artifact.as_ref(),
+                        hash.as_deref(),
+                        urls,
+                        output_name,
+                    )
+                    .await;
+            }
         }
     }
 }
 
-async fn fail(manager: JobManager, job_id: JobId, generation: u64, reason: String) {
+async fn fail(manager: &JobManager, job_id: JobId, generation: u64, reason: String) {
     let Some(record) = manager
         .mark_failed(job_id, generation, reason.clone())
         .await
