@@ -50,10 +50,13 @@ is testable without network access.
 | Paste a bare (multi-line) URL | Same as `/add` |
 | `/status` (alias `/list`) | Disk space, Transmission status, and all jobs |
 | `/start`, `/help` | Command overview |
-| Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · 🗑 delete |
+| Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · ⏳ cancel · 🗑 delete |
 
-Delete is two-step: 🗑 prompts for **Torrent only**, **Torrent + files**, or
-**Cancel**.
+While a job is still pre-seeding, **Cancel** is two-step: ✅ confirms and
+purges the staged partial files, ↩ keeps the download. Once the torrent is
+live, **Delete** takes over: 🗑 prompts for **Torrent only**, **Torrent +
+files**, or **Cancel**. Seeding job cards also show live upload speed and
+share ratio.
 
 ## Configuration
 

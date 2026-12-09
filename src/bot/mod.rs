@@ -1,12 +1,9 @@
-//! Telegram bot controller.
-//!
-//! [`BotCore`] is the pure decision layer — user input in, [`BotResponse`]
-//! out — so routing, authorization, and rendering are fully testable without
-//! a network. `wire.rs` supplies the thin teloxide plumbing: update
-//! filtering, dispatcher wiring, message editing/sending, and the
-//! [`Notifier`] bridge that pushes lifecycle events back into the chat.
+//! Telegram bot controller: [`BotCore`] is the pure decision layer (user
+//! input in, [`BotResponse`] out) so routing and rendering are testable
+//! without a network; `wire.rs` supplies the thin teloxide plumbing.
 
 mod callback;
+mod cancel;
 mod errors;
 mod keyboard;
 mod parser;
@@ -44,6 +41,12 @@ pub enum BotResponse {
         text: String,
         keyboard: Option<InlineKeyboard>,
     },
+    /// Like [`Send`](BotResponse::Send), but also answers the callback with a toast.
+    SendWithToast {
+        text: String,
+        keyboard: Option<InlineKeyboard>,
+        toast: String,
+    },
     /// Answer a callback query with a short toast; sent as a message when
     /// produced outside callback context.
     Toast(String),
@@ -60,7 +63,9 @@ const HELP: &str = concat!(
     "/add &lt;url&gt;… [--output NAME] — queue one or more downloads\n",
     "/status — disk space, Transmission, and all jobs\n",
     "…or just paste a bare URL to queue it.\n\n",
-    "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, 🗑 delete.",
+    "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, ⏳ cancel, 🗑 delete.\n\n",
+    "⏳ cancel purges a pre-seeding job's staged files; 🗑 delete removes a\n",
+    "finished torrent (optionally with its files)."
 );
 
 /// Pure controller: whitelists users and turns input into [`BotResponse`]s.
@@ -127,13 +132,15 @@ impl BotCore {
             Some(action) => match action {
                 CallbackAction::Pause(id) => self.toggle(id, true).await,
                 CallbackAction::Resume(id) => self.toggle(id, false).await,
-                CallbackAction::Refresh(id) | CallbackAction::DeleteCancel(id) => {
-                    self.card(id).await
-                }
+                CallbackAction::Refresh(id)
+                | CallbackAction::DeleteCancel(id)
+                | CallbackAction::CancelAbort(id) => self.card(id).await,
                 CallbackAction::Magnet(id) => self.magnet(id).await,
                 CallbackAction::DeletePrompt(id) => self.prompt_delete(id).await,
                 CallbackAction::DeleteTorrent(id) => self.delete(id, false).await,
                 CallbackAction::DeleteAll(id) => self.delete(id, true).await,
+                CallbackAction::CancelPrompt(id) => cancel::prompt(&self.manager, id).await,
+                CallbackAction::CancelConfirm(id) => cancel::confirm(&self.manager, id).await,
             },
         }
     }
@@ -181,15 +188,28 @@ impl BotCore {
             self.manager.resume(job_id).await
         };
         match result {
-            Ok(job) => card_response(&job),
+            Ok(job) => self.card_for(&job).await,
             Err(err) => toast(&err.to_string()),
         }
     }
 
     async fn card(&self, job_id: JobId) -> BotResponse {
         match self.manager.get_job(job_id).await {
-            Some(job) => card_response(&job),
+            Some(job) => self.card_for(&job).await,
             None => toast("🤷 Job not found"),
+        }
+    }
+
+    /// The job card, enriched with a best-effort live Transmission status
+    /// when the job's torrent exists.
+    async fn card_for(&self, job: &JobRecord) -> BotResponse {
+        let torrent = match job.info_hash.as_deref() {
+            Some(hash) => self.manager.get_torrent(hash).await,
+            None => None,
+        };
+        BotResponse::Send {
+            text: ui::job_card(job, torrent.as_ref()),
+            keyboard: Some(job_keyboard(job)),
         }
     }
 
@@ -260,11 +280,4 @@ fn help() -> BotResponse {
 
 fn toast(text: &str) -> BotResponse {
     BotResponse::Toast(ui::truncate(text, TOAST_LIMIT))
-}
-
-fn card_response(job: &JobRecord) -> BotResponse {
-    BotResponse::Send {
-        text: ui::job_card(job, None),
-        keyboard: Some(job_keyboard(job)),
-    }
 }

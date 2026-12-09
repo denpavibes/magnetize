@@ -184,6 +184,11 @@ impl JobManager {
         self.table.read().await.jobs.get(&job_id).cloned()
     }
 
+    /// Best-effort live Transmission status lookup for a single torrent hash.
+    pub async fn get_torrent(&self, info_hash: &str) -> Option<TorrentStatus> {
+        self.engine.get_torrent(info_hash).await.ok().flatten()
+    }
+
     /// All jobs ordered by creation time.
     pub async fn list_jobs(&self) -> Vec<JobRecord> {
         self.sorted_jobs().await

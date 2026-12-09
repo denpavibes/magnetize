@@ -17,6 +17,9 @@ pub enum CallbackAction {
     DeleteTorrent(JobId),
     DeleteAll(JobId),
     DeleteCancel(JobId),
+    CancelPrompt(JobId),
+    CancelConfirm(JobId),
+    CancelAbort(JobId),
 }
 
 impl CallbackAction {
@@ -29,7 +32,10 @@ impl CallbackAction {
             | Self::DeletePrompt(id)
             | Self::DeleteTorrent(id)
             | Self::DeleteAll(id)
-            | Self::DeleteCancel(id) => id,
+            | Self::DeleteCancel(id)
+            | Self::CancelPrompt(id)
+            | Self::CancelConfirm(id)
+            | Self::CancelAbort(id) => id,
         }
     }
 
@@ -48,6 +54,9 @@ impl CallbackAction {
             Self::DeleteTorrent(_) => "dt",
             Self::DeleteAll(_) => "da",
             Self::DeleteCancel(_) => "dx",
+            Self::CancelPrompt(_) => "c",
+            Self::CancelConfirm(_) => "cc",
+            Self::CancelAbort(_) => "cx",
         }
     }
 
@@ -68,6 +77,9 @@ impl CallbackAction {
             "dt" => Some(Self::DeleteTorrent(job_id)),
             "da" => Some(Self::DeleteAll(job_id)),
             "dx" => Some(Self::DeleteCancel(job_id)),
+            "c" => Some(Self::CancelPrompt(job_id)),
+            "cc" => Some(Self::CancelConfirm(job_id)),
+            "cx" => Some(Self::CancelAbort(job_id)),
             _ => None,
         }
     }
@@ -87,6 +99,9 @@ mod tests {
             CallbackAction::DeleteTorrent(id),
             CallbackAction::DeleteAll(id),
             CallbackAction::DeleteCancel(id),
+            CallbackAction::CancelPrompt(id),
+            CallbackAction::CancelConfirm(id),
+            CallbackAction::CancelAbort(id),
         ]
     }
 
@@ -113,6 +128,18 @@ mod tests {
         assert_eq!(
             CallbackAction::DeleteCancel(id).encode(),
             format!("dx:{hex}")
+        );
+        assert_eq!(
+            CallbackAction::CancelPrompt(id).encode(),
+            format!("c:{hex}")
+        );
+        assert_eq!(
+            CallbackAction::CancelConfirm(id).encode(),
+            format!("cc:{hex}")
+        );
+        assert_eq!(
+            CallbackAction::CancelAbort(id).encode(),
+            format!("cx:{hex}")
         );
     }
 
@@ -156,6 +183,18 @@ mod tests {
         assert_eq!(
             CallbackAction::decode(&format!("dx:{hex}")),
             Some(CallbackAction::DeleteCancel(id))
+        );
+        assert_eq!(
+            CallbackAction::decode(&format!("c:{hex}")),
+            Some(CallbackAction::CancelPrompt(id))
+        );
+        assert_eq!(
+            CallbackAction::decode(&format!("cc:{hex}")),
+            Some(CallbackAction::CancelConfirm(id))
+        );
+        assert_eq!(
+            CallbackAction::decode(&format!("cx:{hex}")),
+            Some(CallbackAction::CancelAbort(id))
         );
     }
 }

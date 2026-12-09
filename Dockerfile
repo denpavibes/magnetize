@@ -16,19 +16,29 @@ WORKDIR /build
 # build` bake every dependency into this layer, so source-only changes
 # below recompile just the `magnetize` crate itself.
 COPY Cargo.toml Cargo.lock ./
+# After the stub build, purge the stub sources *and* every artifact they
+# fingerprinted against (binary, deps, fingerprints) so the real build can
+# never silently reuse the stub binary: preserved build-context mtimes
+# would otherwise let `cargo` consider the cached artifacts fresh.
 RUN mkdir src \
     && printf 'fn main() {}\n' > src/main.rs \
     && touch src/lib.rs \
     && cargo build --release --locked \
-    && rm -rf src
+    && rm -rf src \
+        target/release/magnetize \
+        target/release/deps/magnetize* \
+        target/release/deps/libmagnetize* \
+        target/release/.fingerprint/magnetize* \
+        target/release/.fingerprint/libmagnetize*
 
 COPY src/ src/
-# Drop the stub crate's artifacts so the real build can never silently reuse
-# the stub binary (deterministic timestamps would otherwise let `cargo`
-# consider it fresh) — dependency layers above stay fully cached.
-RUN rm -rf target/release/magnetize target/release/deps/magnetize* \
-    target/release/deps/libmagnetize*
-RUN cargo build --release --locked
+# Fresh mtimes on the real sources so preserved timestamps can never trick
+# Cargo into skipping the crate's own compilation.
+RUN touch src/lib.rs src/main.rs \
+    && cargo build --release --locked
+# Guard: the stub binary prints no help, so a silently reused stub fails
+# the build here instead of shipping a broken image.
+RUN ./target/release/magnetize --help | grep -q -- '--config'
 
 FROM debian:bookworm-slim
 

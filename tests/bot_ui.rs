@@ -6,8 +6,8 @@
 use chrono::Utc;
 use magnetize::{
     bot::ui::{
-        MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, escape_html, human_bytes, job_card, queued_text,
-        started_text, status_text, truncate, truncate_escaped,
+        MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, cancel_done_text, cancel_prompt_text, escape_html,
+        human_bytes, job_card, queued_text, started_text, status_text, truncate, truncate_escaped,
     },
     domain::{DiskSpace, JobPhase, JobRecord, TorrentStatus, TransmissionState},
     manager::StatusSnapshot,
@@ -124,6 +124,40 @@ fn job_card_renders_progress_error_and_torrent_lines() {
 }
 
 #[test]
+fn job_card_renders_seeding_speed_and_ratio() {
+    let mut live = torrent("ab", 4);
+    live.rate_upload = 1536 * 1024; // 1.5 MiB/s
+    let card = job_card(&job(JobPhase::Seeding), Some(&live));
+    assert!(card.contains("Peers: 4 · Up: 2.0 KB · Verify: 100% · Speed: 1.5 MB/s · Ratio: 2.00"));
+
+    // Sub-KiB rates stay in plain bytes.
+    let mut slow = torrent("ab", 1);
+    slow.rate_upload = 512;
+    assert!(job_card(&job(JobPhase::Seeding), Some(&slow)).contains("Speed: 512 B/s"));
+}
+
+#[test]
+fn job_card_ratio_is_zero_when_the_torrent_size_is_unknown() {
+    let mut zero = torrent("ab", 0);
+    zero.total_size = 0;
+    zero.uploaded_ever = 100;
+    let card = job_card(&job(JobPhase::Seeding), Some(&zero));
+    assert!(card.contains("Ratio: 0.00"));
+}
+
+#[test]
+fn cancel_texts_describe_the_purge_and_the_completion() {
+    let job = job(JobPhase::Downloading);
+    let prompt = cancel_prompt_text(&job);
+    assert!(prompt.starts_with("⏳ Cancel <b>model.gguf</b>?"));
+    assert!(prompt.contains("Stop download and delete partial files?"));
+    assert_eq!(
+        cancel_done_text(&job),
+        "⏳ Cancelled <b>model.gguf</b> — staged files removed."
+    );
+}
+
+#[test]
 fn queued_text_prefixes_the_card() {
     let text = queued_text(&job(JobPhase::Queued));
     assert!(text.starts_with("✅ Queued <b>model.gguf</b>"));
@@ -149,7 +183,7 @@ fn status_text_covers_disk_error_and_empty_branches() {
     let text = status_text(&errored);
     assert!(text.contains("💾 Disk: unavailable"));
     assert!(text.contains("unreachable (connection refused &amp; worse)"));
-    assert!(text.contains("— 7 peers · Up 2.0 KB · Verify 100%"));
+    assert!(text.contains("— 7 peers · Up 2.0 KB · Verify 100% · Speed 0 B/s · Ratio 2.00"));
 }
 
 #[test]

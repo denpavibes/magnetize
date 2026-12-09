@@ -114,6 +114,15 @@ fn percent(done: u64, total: u64) -> u64 {
     ((done as f64 / total as f64) * 100.0).min(100.0).round() as u64
 }
 
+/// The live share ratio of a torrent; zero-safe against an unknown total.
+fn share_ratio(torrent: &TorrentStatus) -> f64 {
+    if torrent.total_size == 0 {
+        0.0
+    } else {
+        torrent.uploaded_ever as f64 / torrent.total_size as f64
+    }
+}
+
 /// The HTML job card, optionally enriched with a live Transmission status.
 /// Raw fields are bounded *before* escaping, so the card is always valid,
 /// balanced HTML well within [`MESSAGE_LIMIT`].
@@ -132,10 +141,12 @@ pub fn job_card(job: &JobRecord, torrent: Option<&TorrentStatus>) -> String {
     }
     if let Some(torrent) = torrent {
         lines.push(format!(
-            "Peers: {} · Up: {} · Verify: {:.0}%",
+            "Peers: {} · Up: {} · Verify: {:.0}% · Speed: {}/s · Ratio: {:.2}",
             torrent.peers_connected,
             human_bytes(torrent.uploaded_ever),
-            torrent.percent_done * 100.0
+            torrent.percent_done * 100.0,
+            human_bytes(torrent.rate_upload),
+            share_ratio(torrent),
         ));
     }
     if let Some(error) = job.error.as_deref() {
@@ -150,6 +161,22 @@ pub fn queued_text(job: &JobRecord) -> String {
         "✅ Queued <b>{}</b>\n\n{}",
         truncate_escaped(&job.name, NAME_LIMIT),
         job_card(job, None)
+    )
+}
+
+/// The pre-seeding cancel confirmation prompt.
+pub fn cancel_prompt_text(job: &JobRecord) -> String {
+    format!(
+        "⏳ Cancel <b>{}</b>?\n\nStop download and delete partial files?",
+        truncate_escaped(&job.name, NAME_LIMIT)
+    )
+}
+
+/// The post-cancel confirmation: the job and its staged files are gone.
+pub fn cancel_done_text(job: &JobRecord) -> String {
+    format!(
+        "⏳ Cancelled <b>{}</b> — staged files removed.",
+        truncate_escaped(&job.name, NAME_LIMIT)
     )
 }
 
@@ -247,10 +274,12 @@ fn status_job_line(job: &JobRecord, torrents: &[TorrentStatus]) -> String {
     });
     if let Some(torrent) = torrent {
         line.push_str(&format!(
-            " — {} peers · Up {} · Verify {:.0}%",
+            " — {} peers · Up {} · Verify {:.0}% · Speed {}/s · Ratio {:.2}",
             torrent.peers_connected,
             human_bytes(torrent.uploaded_ever),
-            torrent.percent_done * 100.0
+            torrent.percent_done * 100.0,
+            human_bytes(torrent.rate_upload),
+            share_ratio(torrent),
         ));
     }
     line

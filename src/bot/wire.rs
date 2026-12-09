@@ -149,7 +149,8 @@ async fn render(
     source: Option<&MaybeInaccessibleMessage>,
 ) -> ResponseResult<()> {
     match response {
-        BotResponse::Send { text, keyboard } => {
+        BotResponse::Send { text, keyboard }
+        | BotResponse::SendWithToast { text, keyboard, .. } => {
             let markup = keyboard.as_ref().map(inline_markup);
             match source.and_then(MaybeInaccessibleMessage::regular_message) {
                 Some(message) => {
@@ -224,7 +225,7 @@ async fn handle_callback(bot: Bot, core: Arc<BotCore>, query: CallbackQuery) -> 
     }
     // Answer first so the client-side spinner stops; a toast rides along.
     match &response {
-        BotResponse::Toast(text) => {
+        BotResponse::Toast(text) | BotResponse::SendWithToast { toast: text, .. } => {
             bot.answer_callback_query(query.id.clone())
                 .text(text.clone())
                 .show_alert(true)

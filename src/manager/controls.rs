@@ -136,6 +136,42 @@ impl JobManager {
         self.persist().await?;
         Ok(())
     }
+
+    /// Atomic pre-seeding cancel for the bot's cancel flow: under a single
+    /// table write the record is removed only while it still carries no info
+    /// hash, so a torrent that finished (and persisted) meanwhile can never
+    /// be deleted through this path. Returns `None`, record untouched, once
+    /// the torrent exists.
+    pub async fn cancel_pre_seeding(&self, job_id: JobId) -> Result<Option<JobRecord>> {
+        let record = {
+            let mut table = self.table.write().await;
+            if !table
+                .jobs
+                .get(&job_id)
+                .is_some_and(|record| record.info_hash.is_none())
+            {
+                return Ok(None);
+            }
+            let Some(record) = table.jobs.remove(&job_id) else {
+                return Ok(None);
+            };
+            if let Some(run) = table.runs.remove(&job_id) {
+                run.token.cancel();
+            }
+            record
+        };
+        // Same staging policy as `delete`: an already-unwound worker's job
+        // cleans up here; an active one purges after its cancellation unwinds.
+        if matches!(
+            record.phase,
+            JobPhase::Paused | JobPhase::Failed | JobPhase::Queued
+        ) {
+            let output_name = super::pipeline::explicit_output_name(&record);
+            self.cleanup_staging_for(&record.urls, output_name).await;
+        }
+        self.persist().await?;
+        Ok(Some(record))
+    }
 }
 
 /// Removes a generated `.torrent` file, tolerating a missing one.

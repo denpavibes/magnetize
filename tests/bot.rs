@@ -1,14 +1,16 @@
 //! Integration tests for the pure [`BotCore`] controller: authorization,
-//! command routing, the inline-keyboard flow (including the two-step
-//! delete), and the callback codec — driven through the harness fakes with
-//! no teloxide types involved.
+//! command routing, the inline-keyboard flow (including the two-step delete
+//! and the pre-seeding cancel flow), and the callback codec — driven through
+//! the harness fakes with no teloxide types involved.
 
 mod common;
 
-use common::{Harness, Outcome, record, wait_phase};
+use std::{sync::Arc, time::Duration};
+
+use common::{Harness, Outcome, ScriptedBuilder, ScriptedDownloader, record, wait_phase};
 use magnetize::{
     bot::{BotCore, BotResponse, CallbackAction, job_keyboard},
-    domain::{JobId, JobPhase},
+    domain::{DiskSpace, JobId, JobPhase, JobRecord},
 };
 use uuid::Uuid;
 
@@ -31,6 +33,20 @@ fn core(harness: &Harness) -> BotCore {
     BotCore::new(harness.manager.clone(), vec![OWNER])
 }
 
+fn expected(id: JobId, prefixes: &[&str]) -> Vec<String> {
+    prefixes
+        .iter()
+        .map(|prefix| format!("{prefix}:{}", hex(id)))
+        .collect()
+}
+
+/// A job record whose torrent is already live.
+fn seeded(phase: JobPhase) -> JobRecord {
+    let mut job = record(Uuid::new_v4(), "model.gguf", phase);
+    job.info_hash = Some("abcd".to_owned());
+    job
+}
+
 #[tokio::test]
 async fn unauthorized_sender_is_ignored_for_messages_and_callbacks() {
     let h = Harness::build(vec![], 1);
@@ -43,10 +59,13 @@ async fn unauthorized_sender_is_ignored_for_messages_and_callbacks() {
     );
     // ...and so do their callbacks, even bound to a real job.
     let job = h.manager.enqueue(vec![url("x")], None).await.unwrap();
-    assert_eq!(
-        bot.on_callback(999, &format!("p:{}", hex(job.id))).await,
-        BotResponse::Ignore
-    );
+    for prefix in ["p", "c", "cc", "cx"] {
+        assert_eq!(
+            bot.on_callback(999, &format!("{prefix}:{}", hex(job.id)))
+                .await,
+            BotResponse::Ignore
+        );
+    }
     // The owner is allowed and gets a real answer.
     assert_ne!(bot.on_message(OWNER, "/start").await, BotResponse::Ignore);
 }
@@ -104,7 +123,7 @@ async fn add_command_queues_with_a_keyboard() {
     let hex = hex(h.manager.list_jobs().await[0].id);
     assert_eq!(
         payloads(&keyboard),
-        [format!("p:{hex}"), format!("f:{hex}"), format!("d:{hex}")]
+        [format!("p:{hex}"), format!("f:{hex}"), format!("c:{hex}")]
     );
     wait_phase(
         &h.manager,
@@ -189,6 +208,9 @@ async fn callback_codec_round_trips_and_stays_under_the_wire_limit() {
         CallbackAction::DeleteTorrent(id),
         CallbackAction::DeleteAll(id),
         CallbackAction::DeleteCancel(id),
+        CallbackAction::CancelPrompt(id),
+        CallbackAction::CancelConfirm(id),
+        CallbackAction::CancelAbort(id),
     ];
     for action in actions {
         let encoded = action.encode();
@@ -210,22 +232,33 @@ async fn unknown_callback_payload_toasts() {
 
 #[tokio::test]
 async fn job_keyboard_matrix_follows_phase() {
-    let expected = |id: JobId, prefixes: &[&str]| -> Vec<String> {
-        prefixes
-            .iter()
-            .map(|prefix| format!("{prefix}:{}", hex(id)))
-            .collect()
-    };
-    let matrix: [(JobPhase, Vec<&str>); 6] = [
-        (JobPhase::Queued, vec!["p", "f", "d"]),
-        (JobPhase::Downloading, vec!["p", "f", "d"]),
-        (JobPhase::Paused, vec!["r", "f", "d"]),
-        (JobPhase::Failed, vec!["r", "f", "d"]),
+    // Pre-seeding (no info hash yet): Cancel replaces Delete.
+    let matrix: [(JobPhase, Vec<&str>); 5] = [
+        (JobPhase::Queued, vec!["p", "f", "c"]),
+        (JobPhase::Downloading, vec!["p", "f", "c"]),
+        (JobPhase::Paused, vec!["r", "f", "c"]),
+        (JobPhase::Failed, vec!["r", "f", "c"]),
         (JobPhase::Hashing, vec!["f"]),
-        (JobPhase::Seeding, vec!["p", "m", "f", "d"]),
     ];
     for (phase, prefixes) in matrix {
         let job = record(Uuid::new_v4(), "model.gguf", phase);
+        assert_eq!(
+            payloads(&job_keyboard(&job)),
+            expected(job.id, &prefixes),
+            "{phase}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn job_keyboard_restores_delete_once_a_torrent_exists() {
+    let matrix: [(JobPhase, Vec<&str>); 3] = [
+        (JobPhase::Seeding, vec!["p", "m", "f", "d"]),
+        (JobPhase::Paused, vec!["r", "f", "d"]),
+        (JobPhase::Failed, vec!["r", "f", "d"]),
+    ];
+    for (phase, prefixes) in matrix {
+        let job = seeded(phase);
         assert_eq!(
             payloads(&job_keyboard(&job)),
             expected(job.id, &prefixes),
@@ -253,7 +286,7 @@ async fn pause_then_resume_callbacks_toggle_a_downloading_job() {
         [
             format!("r:{}", hex(job.id)),
             format!("f:{}", hex(job.id)),
-            format!("d:{}", hex(job.id))
+            format!("c:{}", hex(job.id))
         ]
     );
 
@@ -347,7 +380,153 @@ async fn two_step_delete_flow_covers_torrent_only_all_and_cancel() {
 }
 
 #[tokio::test]
-async fn refresh_and_magnet_callbacks_toast_for_unknown_jobs() {
+async fn refresh_on_a_seeding_job_renders_live_transmission_stats() {
+    // `mark_seeded` stores the builder's info hash while `MockEngine` keys
+    // its map by `add_torrent`'s return, so both fakes must agree on it.
+    let builder = ScriptedBuilder::ok();
+    builder.with_hash("feedface");
+    let h = Harness::build_with(
+        vec![success("model", false)],
+        2,
+        builder,
+        Some(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        }),
+        false,
+    );
+    h.engine.with_fixed_hash("feedface");
+    let bot = core(&h);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+
+    // The card callback enriches the card with the live torrent (the
+    // harness engine reports 7 peers, 2.0 KB uploaded of 1.0 KB, 0 B/s).
+    let card = bot.on_callback(OWNER, &format!("f:{}", hex(job.id))).await;
+    let BotResponse::Send { text, .. } = card else {
+        panic!("expected Send, got {card:?}");
+    };
+    assert!(
+        text.contains("Peers: 7 · Up: 2.0 KB · Verify: 100% · Speed: 0 B/s · Ratio: 2.00"),
+        "card should carry live stats, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_prompt_then_keep_restores_the_job_card() {
+    let h = Harness::build(vec![Outcome::CancelGate], 2);
+    let bot = core(&h);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    let id = hex(job.id);
+
+    // Step 1: `c` prompts with the two-button confirm keyboard.
+    let prompt = bot.on_callback(OWNER, &format!("c:{id}")).await;
+    let BotResponse::Send { text, keyboard } = prompt else {
+        panic!("expected Send, got {prompt:?}");
+    };
+    assert!(text.contains("Cancel <b>model</b>?"));
+    assert!(text.contains("Stop download and delete partial files?"));
+    assert_eq!(
+        payloads(&keyboard.expect("prompt carries a keyboard")),
+        [format!("cc:{id}"), format!("cx:{id}")]
+    );
+
+    // Step 2: `cx` backs out back to the regular job card.
+    let card = bot.on_callback(OWNER, &format!("cx:{id}")).await;
+    let BotResponse::Send { text, keyboard } = card else {
+        panic!("expected Send, got {card:?}");
+    };
+    assert!(text.contains("downloading"));
+    assert_eq!(
+        payloads(&keyboard.expect("card carries a keyboard")),
+        expected(job.id, &["p", "f", "c"])
+    );
+    assert_eq!(h.manager.list_jobs().await.len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_confirm_purges_the_staged_files_of_a_pre_seeding_job() {
+    // A concrete downloader so the recorded `cleanup_staging` calls are
+    // observable: the parked worker owns the purge once cancelled.
+    let downloader = Arc::new(ScriptedDownloader::new(
+        vec![Outcome::CancelGate],
+        Some(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        }),
+    ));
+    let h = Harness::build_with_downloader(downloader.clone());
+    let bot = core(&h);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    let id = hex(job.id);
+
+    let prompt = bot.on_callback(OWNER, &format!("c:{id}")).await;
+    assert!(matches!(prompt, BotResponse::Send { .. }));
+    let cancelled = bot.on_callback(OWNER, &format!("cc:{id}")).await;
+    let BotResponse::Send { text, keyboard } = cancelled else {
+        panic!("expected Send, got {cancelled:?}");
+    };
+    assert!(text.contains("Cancelled <b>model</b>"));
+    assert!(text.contains("staged files removed"));
+    assert!(keyboard.is_none());
+    assert!(h.manager.list_jobs().await.is_empty());
+
+    // The cancelled worker unwinds and purges staging asynchronously.
+    let mut cleanups = downloader.cleanup_calls();
+    for _ in 0..200 {
+        if !cleanups.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        cleanups = downloader.cleanup_calls();
+    }
+    assert_eq!(cleanups.len(), 1);
+    assert_eq!(cleanups[0].urls, [url("model")]);
+    assert_eq!(cleanups[0].output_name, None);
+}
+
+#[tokio::test]
+async fn stale_cancel_clicks_refresh_the_card_with_a_toast() {
+    // The torrent finished while a cancel card was on screen: both cancel
+    // steps must refresh the card and explain via toast instead of acting.
+    let h = Harness::build(vec![success("model", false)], 2);
+    let bot = core(&h);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    let id = hex(job.id);
+
+    let prompt = bot.on_callback(OWNER, &format!("c:{id}")).await;
+    let BotResponse::SendWithToast {
+        text,
+        keyboard,
+        toast,
+    } = prompt
+    else {
+        panic!("expected SendWithToast, got {prompt:?}");
+    };
+    assert!(text.contains("seeding"));
+    assert_eq!(toast, "🧲 Torrent is ready — use Delete to remove it.");
+    assert_eq!(
+        payloads(&keyboard.expect("refreshed card")),
+        expected(job.id, &["p", "m", "f", "d"])
+    );
+
+    let confirm = bot.on_callback(OWNER, &format!("cc:{id}")).await;
+    let BotResponse::SendWithToast { toast, .. } = confirm else {
+        panic!("expected SendWithToast, got {confirm:?}");
+    };
+    assert_eq!(
+        toast,
+        "⏳ Download already finished; use Delete to remove torrent."
+    );
+    // The stale confirm must not have deleted the job.
+    assert_eq!(h.manager.list_jobs().await.len(), 1);
+}
+
+#[tokio::test]
+async fn refresh_magnet_and_cancel_callbacks_toast_for_unknown_jobs() {
     let h = Harness::build(vec![], 1);
     let bot = core(&h);
     let ghost = Uuid::new_v4();
@@ -361,6 +540,18 @@ async fn refresh_and_magnet_callbacks_toast_for_unknown_jobs() {
     );
     assert_eq!(
         bot.on_callback(OWNER, &format!("d:{}", hex(ghost))).await,
+        BotResponse::Toast("🤷 Job not found".to_owned())
+    );
+    assert_eq!(
+        bot.on_callback(OWNER, &format!("c:{}", hex(ghost))).await,
+        BotResponse::Toast("🤷 Job not found".to_owned())
+    );
+    assert_eq!(
+        bot.on_callback(OWNER, &format!("cc:{}", hex(ghost))).await,
+        BotResponse::Toast("🤷 Job not found".to_owned())
+    );
+    assert_eq!(
+        bot.on_callback(OWNER, &format!("cx:{}", hex(ghost))).await,
         BotResponse::Toast("🤷 Job not found".to_owned())
     );
 }
