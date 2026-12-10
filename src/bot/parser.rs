@@ -1,7 +1,16 @@
 //! `/add` argument parsing: whitespace/newline-separated URLs with an
-//! optional `--output NAME` / `--output=NAME` / `-o NAME` flag.
+//! optional output-name flag — `name=NAME`, `-o NAME`/`-o=NAME`,
+//! `--output NAME`/`--output=NAME`, plus em/en-dash Telegram-typography
+//! aliases — and a quote-aware tokenizer that keeps whitespace inside
+//! `"…"`, `'…'`, `“…”`, and `‘…’`.
 
 use url::Url;
+
+/// Output-name flags whose value is the *next* token (`-o NAME` form).
+const OUTPUT_FLAGS: [&str; 4] = ["--output", "—output", "–output", "-o"];
+
+/// Output-name flags whose value is glued after `=` (`name=NAME` form).
+const NAME_PREFIXES: [&str; 5] = ["name=", "-o=", "--output=", "—output=", "–output="];
 
 /// A validated `/add` request ready for [`crate::manager::JobManager::enqueue`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,17 +24,27 @@ pub struct AddRequest {
 pub fn parse_add(args: &str) -> Result<AddRequest, String> {
     let mut urls = Vec::new();
     let mut output_name = None;
-    let mut tokens = args.split_whitespace().peekable();
-    while let Some(token) = tokens.next() {
-        if token == "--output" || token == "-o" {
-            let value = match tokens.next() {
-                Some(value) => value,
-                None => return Err(format!("'{token}' requires a value")),
-            };
-            output_name = Some(parse_output_name(value)?);
+    let tokens = tokenize(args)?;
+    let mut index = 0;
+    while let Some(token) = tokens.get(index) {
+        index += 1;
+        // Glued forms (`name=NAME`, `-o=NAME`, `--output=NAME`, …).
+        if let Some(prefix) = NAME_PREFIXES
+            .iter()
+            .find(|prefix| token.starts_with(**prefix))
+        {
+            output_name = Some(parse_output_name(&token[prefix.len()..])?);
             continue;
         }
-        if let Some(value) = token.strip_prefix("--output=") {
+        // Space-separated forms (`--output NAME`, `-o NAME`, …).
+        if OUTPUT_FLAGS.contains(&token.as_str()) {
+            let value = match tokens.get(index) {
+                Some(value) => {
+                    index += 1;
+                    value
+                }
+                None => return Err(format!("'{token}' requires a value")),
+            };
             output_name = Some(parse_output_name(value)?);
             continue;
         }
@@ -39,6 +58,60 @@ pub fn parse_add(args: &str) -> Result<AddRequest, String> {
         return Err("no download URLs given".to_owned());
     }
     Ok(AddRequest { urls, output_name })
+}
+
+/// The matching close for an opening quote character. `”` and `’` are
+/// closers only, so a token starting with one stays literal.
+fn quote_closer(ch: char) -> Option<char> {
+    match ch {
+        '"' | '\'' => Some(ch),
+        '“' => Some('”'),
+        '‘' => Some('’'),
+        _ => None,
+    }
+}
+
+/// True when a quote at this point may open a quoted region: at a token
+/// start, or immediately after `=` in a name flag. Mid-token apostrophes
+/// (e.g. `it's-file.gguf` in a URL) never enter quote mode.
+fn quote_opens(current: &str) -> bool {
+    current.is_empty() || NAME_PREFIXES.contains(&current)
+}
+
+/// Splits `args` into tokens, keeping whitespace *inside* matched quotes
+/// and stripping the quote characters themselves. A quote region that
+/// never closes is an error.
+fn tokenize(args: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut session: Option<(char, char)> = None;
+    for ch in args.chars() {
+        match session {
+            Some((_, close)) if ch == close => session = None,
+            Some(_) => current.push(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() || quoted {
+                    tokens.push(std::mem::take(&mut current));
+                    quoted = false;
+                }
+            }
+            None => match quote_closer(ch) {
+                Some(close) if quote_opens(&current) => {
+                    session = Some((ch, close));
+                    quoted = true;
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+    if let Some((open, _)) = session {
+        return Err(format!("unclosed quote in '{open}{current}'"));
+    }
+    if !current.is_empty() || quoted {
+        tokens.push(current);
+    }
+    Ok(tokens)
 }
 
 /// Validates one `--output` flag value: trims it and rejects blanks. Pure —
@@ -112,5 +185,58 @@ mod tests {
 
         let err = parse_add("https://a.test/ok ftp://b.test/no").unwrap_err();
         assert!(err.contains("http or https"), "{err}");
+    }
+
+    #[test]
+    fn parses_glued_name_forms_and_dash_aliases() {
+        for args in [
+            "https://a.test/x name=model.bin",
+            "https://a.test/x -o=model.bin",
+            "https://a.test/x --output=model.bin",
+            "https://a.test/x —output=model.bin",
+            "https://a.test/x –output=model.bin",
+            "https://a.test/x —output model.bin",
+            "https://a.test/x –output model.bin",
+        ] {
+            let request = parse_add(args).unwrap();
+            assert_eq!(request.output_name.as_deref(), Some("model.bin"), "{args}");
+            assert_eq!(request.urls, ["https://a.test/x"]);
+        }
+    }
+
+    #[test]
+    fn tokenizer_keeps_quoted_spaces_and_rejects_bad_quotes() {
+        // Quoted values keep their inner spaces in every flag form.
+        for args in [
+            "https://a.test/x name=\"My Model\"",
+            "https://a.test/x name='My Model'",
+            "https://a.test/x name=\"My Model\"",
+            "https://a.test/x name='My Model'",
+            "https://a.test/x -o \"My Model\"",
+            "https://a.test/x --output 'My Model'",
+            "https://a.test/x —output=\"My Model\"",
+            "https://a.test/x –output='My Model'",
+        ] {
+            let request = parse_add(args).unwrap();
+            assert_eq!(request.output_name.as_deref(), Some("My Model"), "{args}");
+        }
+        // A mid-token apostrophe never enters quote mode.
+        let request = parse_add("https://a.test/it's-file.gguf").unwrap();
+        assert_eq!(request.urls, ["https://a.test/it's-file.gguf"]);
+        // Unclosed and empty quoted values are rejected.
+        let err = parse_add("https://a.test/x --output \"My Model").unwrap_err();
+        assert!(err.contains("unclosed quote"), "{err}");
+        for args in [
+            "https://a.test/x name=\"\"",
+            "https://a.test/x -o ''",
+            "https://a.test/x --output \"\"",
+            "https://a.test/x name='My Model",
+        ] {
+            let err = parse_add(args).unwrap_err();
+            assert!(
+                err.contains("unclosed quote") || err.contains("must not be empty"),
+                "{args} -> {err}"
+            );
+        }
     }
 }

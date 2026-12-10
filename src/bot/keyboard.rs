@@ -35,7 +35,7 @@ pub fn job_keyboard(job: &JobRecord) -> InlineKeyboard {
     let refresh = button("🔄 Refresh", format!("f:{id}"));
     let magnet = button("🧲 Magnet", format!("m:{id}"));
     let last = if job.info_hash.is_none() {
-        button("⏳ Cancel", format!("c:{id}"))
+        button("❌ Cancel", format!("c:{id}"))
     } else {
         button("🗑 Delete", format!("d:{id}"))
     };
@@ -66,7 +66,7 @@ pub fn cancel_confirm_keyboard(job_id: JobId) -> InlineKeyboard {
     let id = job_id.simple().to_string();
     InlineKeyboard {
         rows: vec![vec![
-            button("✅ Confirm Cancel", format!("cc:{id}")),
+            button("❌ Confirm Cancel", format!("cc:{id}")),
             button("↩ Keep", format!("cx:{id}")),
         ]],
     }

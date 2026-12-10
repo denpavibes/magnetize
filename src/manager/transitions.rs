@@ -185,6 +185,11 @@ impl JobManager {
         job.info_hash = Some(artifact.info_hash.clone());
         job.torrent_path = Some(artifact.torrent_path.clone());
         job.magnet_link = Some(artifact.magnet_link.clone());
+        // The finished artifact is the source of truth for the payload size,
+        // so a multi-file bundle's full size lands in `state.json` even when
+        // the last progress tick only saw a partial byte count.
+        job.downloaded_bytes = artifact.total_size;
+        job.total_bytes = Some(artifact.total_size);
         job.error = None;
         job.updated_at = Utc::now();
         Some(job.clone())

@@ -60,11 +60,12 @@ pub enum BotResponse {
 
 const HELP: &str = concat!(
     "🧲 <b>magnetize</b>\n\n",
-    "/add &lt;url&gt;… [--output NAME] — queue one or more downloads\n",
+    "/add &lt;url&gt;… [name=NAME] [-o NAME] [--output NAME] — queue downloads\n",
+    "Quote names with spaces: name=\"My Model\" (—output / –output work too)\n",
     "/status — disk space, Transmission, and all jobs\n",
     "…or just paste a bare URL to queue it.\n\n",
-    "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, ⏳ cancel, 🗑 delete.\n\n",
-    "⏳ cancel purges a pre-seeding job's staged files; 🗑 delete removes a\n",
+    "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, ❌ cancel, 🗑 delete.\n\n",
+    "❌ cancel purges a pre-seeding job's staged files; 🗑 delete removes a\n",
     "finished torrent (optionally with its files)."
 );
 

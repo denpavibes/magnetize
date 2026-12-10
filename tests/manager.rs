@@ -65,6 +65,32 @@ async fn happy_path_reaches_seeding_and_announces() {
 }
 
 #[tokio::test]
+async fn mark_seeded_persists_the_full_bundle_size() {
+    // Two URLs share one scripted payload; the artifact's full size — not
+    // any partial progress tick — must land in the job record and store.
+    let h = Harness::build(vec![success("bundle", true)], 2);
+    let job = h
+        .manager
+        .enqueue(vec![url("one"), url("two")], None)
+        .await
+        .unwrap();
+    let seeded = wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    assert_eq!(seeded.downloaded_bytes, 64);
+    assert_eq!(seeded.total_bytes, Some(64));
+    // The persisted record carries the same full size.
+    let saved = h
+        .store
+        .load()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| record.id == job.id)
+        .expect("seeded job persisted");
+    assert_eq!(saved.downloaded_bytes, 64);
+    assert_eq!(saved.total_bytes, Some(64));
+}
+
+#[tokio::test]
 async fn single_slot_cap_queues_the_second_job_and_delete_unwinds() {
     let h = Harness::build(vec![Outcome::CancelGate], 1);
 

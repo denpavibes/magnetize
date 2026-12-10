@@ -29,6 +29,15 @@ fn payloads(keyboard: &magnetize::bot::InlineKeyboard) -> Vec<String> {
         .collect()
 }
 
+fn labels(keyboard: &magnetize::bot::InlineKeyboard) -> Vec<String> {
+    keyboard
+        .rows
+        .iter()
+        .flatten()
+        .map(|button| button.text.clone())
+        .collect()
+}
+
 fn core(harness: &Harness) -> BotCore {
     BotCore::new(harness.manager.clone(), vec![OWNER])
 }
@@ -125,6 +134,7 @@ async fn add_command_queues_with_a_keyboard() {
         payloads(&keyboard),
         [format!("p:{hex}"), format!("f:{hex}"), format!("c:{hex}")]
     );
+    assert_eq!(labels(&keyboard), ["⏸ Pause", "🔄 Refresh", "❌ Cancel"]);
     wait_phase(
         &h.manager,
         h.manager.list_jobs().await[0].id,
@@ -147,7 +157,17 @@ async fn add_accepts_output_flags_and_bare_urls() {
     // Bare (unprefixed) URL goes straight to /add.
     let bare = bot.on_message(OWNER, "https://a.test/other.bin").await;
     assert!(matches!(bare, BotResponse::Send { .. }));
-    assert_eq!(h.manager.list_jobs().await.len(), 2);
+    // Glued `name="…"` form keeps its quoted spaces.
+    let named = bot
+        .on_message(OWNER, "/add https://a.test/y name=\"My Model\"")
+        .await;
+    assert!(matches!(named, BotResponse::Send { .. }));
+    let jobs = h.manager.list_jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert!(
+        jobs.iter().any(|job| job.name == "My Model"),
+        "quoted name queued: {jobs:?}"
+    );
     // Unknown flag surfaces a friendly warning.
     let bad = bot
         .on_message(OWNER, "/add https://a.test/x --frobnicate")
@@ -407,7 +427,11 @@ async fn refresh_on_a_seeding_job_renders_live_transmission_stats() {
         panic!("expected Send, got {card:?}");
     };
     assert!(
-        text.contains("Peers: 7 · Up: 2.0 KB · Verify: 100% · Speed: 0 B/s · Ratio: 2.00"),
+        text.contains("Size: 1.0 KB"),
+        "card should carry the live torrent size, got: {text}"
+    );
+    assert!(
+        text.contains("Peers: 7 · Up: 2.0 KB · Speed: 0 B/s · Ratio: 2.00"),
         "card should carry live stats, got: {text}"
     );
 }
@@ -427,10 +451,9 @@ async fn cancel_prompt_then_keep_restores_the_job_card() {
     };
     assert!(text.contains("Cancel <b>model</b>?"));
     assert!(text.contains("Stop download and delete partial files?"));
-    assert_eq!(
-        payloads(&keyboard.expect("prompt carries a keyboard")),
-        [format!("cc:{id}"), format!("cx:{id}")]
-    );
+    let kb = keyboard.expect("prompt carries a keyboard");
+    assert_eq!(payloads(&kb), [format!("cc:{id}"), format!("cx:{id}")]);
+    assert_eq!(labels(&kb), ["❌ Confirm Cancel", "↩ Keep"]);
 
     // Step 2: `cx` backs out back to the regular job card.
     let card = bot.on_callback(OWNER, &format!("cx:{id}")).await;

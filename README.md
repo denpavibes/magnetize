@@ -46,17 +46,20 @@ is testable without network access.
 
 | Input | Effect |
 | --- | --- |
-| `/add <url>…` (alias `/download`) | Queue one or more URLs; optional `--output NAME` |
+| `/add <url>…` (alias `/download`) | Queue one or more URLs; optional `name=NAME`, `-o NAME`, or `--output NAME` (quote names containing spaces) |
 | Paste a bare (multi-line) URL | Same as `/add` |
 | `/status` (alias `/list`) | Disk space, Transmission status, and all jobs |
 | `/start`, `/help` | Command overview |
-| Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · ⏳ cancel · 🗑 delete |
+| Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · ❌ cancel · 🗑 delete |
 
-While a job is still pre-seeding, **Cancel** is two-step: ✅ confirms and
-purges the staged partial files, ↩ keeps the download. Once the torrent is
-live, **Delete** takes over: 🗑 prompts for **Torrent only**, **Torrent +
-files**, or **Cancel**. Seeding job cards also show live upload speed and
-share ratio.
+Example: `/add https://a.test/model.gguf name="My Model.gguf"` queues the
+download under the quoted name; `-o NAME` and `--output NAME` are aliases.
+
+While a job is still pre-seeding, **❌ Cancel** is two-step: ❌ Confirm Cancel
+purges the staged partial files, ↩ Keep backs out. Once the torrent is live,
+**Delete** takes over: 🗑 prompts for **Torrent only**, **Torrent + files**,
+or **Cancel**. Seeding job cards show the payload **Size** plus live peer
+counts, upload speed, and share ratio.
 
 ## Configuration
 

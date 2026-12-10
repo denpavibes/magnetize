@@ -119,21 +119,29 @@ fn job_card_renders_progress_error_and_torrent_lines() {
     let mut failing = job(JobPhase::Failed);
     failing.error = Some("disk & <full>".to_owned());
     let card = job_card(&failing, Some(&torrent("ab", 3)));
-    assert!(card.contains("Peers: 3 · Up: 2.0 KB · Verify: 100%"));
+    assert!(card.contains("Progress: 512 B / 1.0 KB (50%)"));
+    assert!(card.contains("Peers: 3 · Up: 2.0 KB · Speed: 0 B/s · Ratio: 2.00"));
     assert!(card.contains("⚠️ disk &amp; &lt;full&gt;"));
+    // The seeding-only `Verify:` stat is gone from the card.
+    assert!(!card.contains("Verify"));
 }
 
 #[test]
 fn job_card_renders_seeding_speed_and_ratio() {
     let mut live = torrent("ab", 4);
     live.rate_upload = 1536 * 1024; // 1.5 MiB/s
-    let card = job_card(&job(JobPhase::Seeding), Some(&live));
-    assert!(card.contains("Peers: 4 · Up: 2.0 KB · Verify: 100% · Speed: 1.5 MB/s · Ratio: 2.00"));
+    let mut seeded = job(JobPhase::Seeding);
+    seeded.info_hash = Some("ab".to_owned());
+    let card = job_card(&seeded, Some(&live));
+    // A live torrent swaps `Progress:` for the payload `Size:`.
+    assert!(card.contains("Size: 1.0 KB"));
+    assert!(!card.contains("Progress:"));
+    assert!(card.contains("Peers: 4 · Up: 2.0 KB · Speed: 1.5 MB/s · Ratio: 2.00"));
 
     // Sub-KiB rates stay in plain bytes.
     let mut slow = torrent("ab", 1);
     slow.rate_upload = 512;
-    assert!(job_card(&job(JobPhase::Seeding), Some(&slow)).contains("Speed: 512 B/s"));
+    assert!(job_card(&seeded, Some(&slow)).contains("Speed: 512 B/s"));
 }
 
 #[test]
@@ -146,14 +154,36 @@ fn job_card_ratio_is_zero_when_the_torrent_size_is_unknown() {
 }
 
 #[test]
+fn job_card_size_prefers_live_total_then_job_records() {
+    let mut seeded = job(JobPhase::Seeding);
+    seeded.info_hash = Some("ab".to_owned());
+    seeded.total_bytes = Some(2048);
+    // The live Transmission total wins over the job record.
+    let card = job_card(&seeded, Some(&torrent("ab", 0)));
+    assert!(card.contains("Size: 1.0 KB"));
+    // An unknown live total falls back to the job's recorded total.
+    let mut zero = torrent("ab", 0);
+    zero.total_size = 0;
+    assert!(job_card(&seeded, Some(&zero)).contains("Size: 2.0 KB"));
+    // No torrent at all: still the recorded total, never a `Progress:` line.
+    let card = job_card(&seeded, None);
+    assert!(card.contains("Size: 2.0 KB"));
+    assert!(!card.contains("Progress:"));
+    // With no recorded total either, the downloaded bytes are shown.
+    seeded.total_bytes = None;
+    seeded.downloaded_bytes = 700;
+    assert!(job_card(&seeded, None).contains("Size: 700 B"));
+}
+
+#[test]
 fn cancel_texts_describe_the_purge_and_the_completion() {
     let job = job(JobPhase::Downloading);
     let prompt = cancel_prompt_text(&job);
-    assert!(prompt.starts_with("⏳ Cancel <b>model.gguf</b>?"));
+    assert!(prompt.starts_with("❌ Cancel <b>model.gguf</b>?"));
     assert!(prompt.contains("Stop download and delete partial files?"));
     assert_eq!(
         cancel_done_text(&job),
-        "⏳ Cancelled <b>model.gguf</b> — staged files removed."
+        "❌ Cancelled <b>model.gguf</b> — staged files removed."
     );
 }
 
@@ -183,7 +213,8 @@ fn status_text_covers_disk_error_and_empty_branches() {
     let text = status_text(&errored);
     assert!(text.contains("💾 Disk: unavailable"));
     assert!(text.contains("unreachable (connection refused &amp; worse)"));
-    assert!(text.contains("— 7 peers · Up 2.0 KB · Verify 100% · Speed 0 B/s · Ratio 2.00"));
+    assert!(text.contains("Size: 1.0 KB"));
+    assert!(text.contains("— 7 peers · Up 2.0 KB · Speed 0 B/s · Ratio 2.00"));
 }
 
 #[test]

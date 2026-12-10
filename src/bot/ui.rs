@@ -2,6 +2,8 @@
 //! human-friendly byte counts, job cards, status summaries, and the inline
 //! keyboard matrices.
 
+mod lines;
+
 use crate::{
     domain::{JobRecord, TorrentStatus},
     manager::StatusSnapshot,
@@ -114,15 +116,6 @@ fn percent(done: u64, total: u64) -> u64 {
     ((done as f64 / total as f64) * 100.0).min(100.0).round() as u64
 }
 
-/// The live share ratio of a torrent; zero-safe against an unknown total.
-fn share_ratio(torrent: &TorrentStatus) -> f64 {
-    if torrent.total_size == 0 {
-        0.0
-    } else {
-        torrent.uploaded_ever as f64 / torrent.total_size as f64
-    }
-}
-
 /// The HTML job card, optionally enriched with a live Transmission status.
 /// Raw fields are bounded *before* escaping, so the card is always valid,
 /// balanced HTML well within [`MESSAGE_LIMIT`].
@@ -131,22 +124,21 @@ pub fn job_card(job: &JobRecord, torrent: Option<&TorrentStatus>) -> String {
         format!("📦 <b>{}</b>", truncate_escaped(&job.name, NAME_LIMIT)),
         format!("Phase: <code>{}</code>", job.phase),
     ];
-    if let Some(total) = job.total_bytes {
+    if job.info_hash.is_some() {
+        lines.push(lines::size_segment(job, torrent));
+    } else if let Some(total) = job.total_bytes {
         lines.push(format!(
-            "Progress: {} / {} ({}%)",
-            human_bytes(job.downloaded_bytes),
-            human_bytes(total),
-            percent(job.downloaded_bytes, total)
+            "Progress: {}",
+            lines::progress_segment(job.downloaded_bytes, total)
         ));
     }
     if let Some(torrent) = torrent {
         lines.push(format!(
-            "Peers: {} · Up: {} · Verify: {:.0}% · Speed: {}/s · Ratio: {:.2}",
+            "Peers: {} · Up: {} · Speed: {}/s · Ratio: {:.2}",
             torrent.peers_connected,
             human_bytes(torrent.uploaded_ever),
-            torrent.percent_done * 100.0,
             human_bytes(torrent.rate_upload),
-            share_ratio(torrent),
+            lines::share_ratio(torrent),
         ));
     }
     if let Some(error) = job.error.as_deref() {
@@ -167,7 +159,7 @@ pub fn queued_text(job: &JobRecord) -> String {
 /// The pre-seeding cancel confirmation prompt.
 pub fn cancel_prompt_text(job: &JobRecord) -> String {
     format!(
-        "⏳ Cancel <b>{}</b>?\n\nStop download and delete partial files?",
+        "❌ Cancel <b>{}</b>?\n\nStop download and delete partial files?",
         truncate_escaped(&job.name, NAME_LIMIT)
     )
 }
@@ -175,7 +167,7 @@ pub fn cancel_prompt_text(job: &JobRecord) -> String {
 /// The post-cancel confirmation: the job and its staged files are gone.
 pub fn cancel_done_text(job: &JobRecord) -> String {
     format!(
-        "⏳ Cancelled <b>{}</b> — staged files removed.",
+        "❌ Cancelled <b>{}</b> — staged files removed.",
         truncate_escaped(&job.name, NAME_LIMIT)
     )
 }
@@ -236,7 +228,7 @@ pub fn status_text(snapshot: &StatusSnapshot) -> String {
     let mut used = lines.chars().count();
     let mut hidden = 0;
     for job in &snapshot.jobs {
-        let line = status_job_line(job, &snapshot.torrents);
+        let line = lines::status_job_line(job, &snapshot.torrents);
         let width = line.chars().count() + 1; // + trailing newline
         if used + width + FOOTER_RESERVE > MESSAGE_LIMIT {
             hidden += 1;
@@ -250,39 +242,6 @@ pub fn status_text(snapshot: &StatusSnapshot) -> String {
         lines.push_str(&format!("… and {hidden} more job(s)"));
     }
     lines
-}
-
-/// One `/status` line for a single job, with optional live-torrent enrichment.
-fn status_job_line(job: &JobRecord, torrents: &[TorrentStatus]) -> String {
-    let mut line = format!(
-        "📦 <b>{}</b> — <code>{}</code>",
-        truncate_escaped(&job.name, NAME_LIMIT),
-        job.phase
-    );
-    if let Some(total) = job.total_bytes {
-        line.push_str(&format!(
-            " — {} / {} ({}%)",
-            human_bytes(job.downloaded_bytes),
-            human_bytes(total),
-            percent(job.downloaded_bytes, total)
-        ));
-    }
-    let torrent = torrents.iter().find(|torrent| {
-        job.info_hash
-            .as_deref()
-            .is_some_and(|hash| torrent.hash.eq_ignore_ascii_case(hash))
-    });
-    if let Some(torrent) = torrent {
-        line.push_str(&format!(
-            " — {} peers · Up {} · Verify {:.0}% · Speed {}/s · Ratio {:.2}",
-            torrent.peers_connected,
-            human_bytes(torrent.uploaded_ever),
-            torrent.percent_done * 100.0,
-            human_bytes(torrent.rate_upload),
-            share_ratio(torrent),
-        ));
-    }
-    line
 }
 
 #[cfg(test)]

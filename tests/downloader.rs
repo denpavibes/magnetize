@@ -614,6 +614,69 @@ async fn multi_url_bundle_disambiguates_duplicates() {
 }
 
 #[tokio::test]
+async fn multi_url_progress_climbs_monotonically_without_a_total() {
+    let server = MockServer::start().await;
+    let first = content(8 * 1024, 211);
+    let second = content(12 * 1024, 212);
+    Mock::given(method("GET"))
+        .and(path("/a.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(first.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/b.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(second.clone()))
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[
+        &format!("{}/a.bin", server.uri()),
+        &format!("{}/b.bin", server.uri()),
+    ]);
+    let (tx, mut rx) = mpsc::channel(256);
+    downloader()
+        .download_job(
+            &urls,
+            box_.staging(),
+            box_.downloads(),
+            None,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .expect("multi-URL bundle downloads");
+    // The sender is moved into `download_job`, so the channel is closed once
+    // the job returns: drain every reported progress event.
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(!events.is_empty(), "progress events reported");
+    let mut previous = 0;
+    for event in &events {
+        assert_eq!(
+            event.total_bytes, None,
+            "bundle members report no single-file total: {event:?}"
+        );
+        assert!(
+            event.downloaded_bytes >= previous,
+            "progress must climb monotonically across files: {events:?}"
+        );
+        previous = event.downloaded_bytes;
+    }
+    let total = (first.len() + second.len()) as u64;
+    assert_eq!(events.last().expect("events").downloaded_bytes, total);
+    // The first member's completion is reported exactly at the boundary.
+    assert!(
+        events
+            .iter()
+            .any(|event| event.downloaded_bytes == first.len() as u64),
+        "first member boundary reported: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn invalid_output_names_rejected() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

@@ -110,6 +110,9 @@ impl Downloader for HttpDownloader {
 
         let mut seen = HashMap::new();
         let mut resolved = Vec::with_capacity(parsed.len());
+        // Cumulative bytes of the bundle members already completed, so a
+        // multi-URL job's progress climbs monotonically across files.
+        let mut completed_bytes = 0_u64;
         for (index, url) in parsed.iter().enumerate() {
             let fallback = if multi {
                 format!("file_{index}.bin")
@@ -127,8 +130,11 @@ impl Downloader for HttpDownloader {
                 retry_base_delay: self.retry_base_delay,
                 cancel: &cancel,
                 progress_tx: &progress_tx,
+                completed_bytes,
+                multi_file: multi,
             };
             let outcome = fetch::download_one(&self.client, params).await?;
+            completed_bytes = completed_bytes.saturating_add(outcome.bytes);
             resolved.push(disambiguate(&mut seen, index, outcome.filename));
         }
         staging::finalize(&job_root, downloads_dir, bundle.as_deref(), &resolved).await

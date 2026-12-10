@@ -27,6 +27,8 @@ use crate::error::{MagnetizeError, Result};
 pub(super) struct FetchOutcome {
     /// Resolved final filename for this URL.
     pub filename: String,
+    /// Exact byte length of this member, for the bundle's cumulative progress.
+    pub bytes: u64,
 }
 
 /// All knobs and context for one [`download_one`] invocation.
@@ -41,6 +43,10 @@ pub(super) struct FetchParams<'a> {
     pub retry_base_delay: Duration,
     pub cancel: &'a CancellationToken,
     pub progress_tx: &'a mpsc::Sender<DownloadProgress>,
+    /// Bytes of the bundle members completed before this URL.
+    pub completed_bytes: u64,
+    /// Multi-URL bundle: progress accumulates across members, no single total.
+    pub multi_file: bool,
 }
 
 /// Fetches (or resumes) one URL into its `.part` file and returns the
@@ -97,13 +103,14 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
                 report_progress(
                     params.progress_tx,
                     DownloadProgress {
-                        downloaded_bytes: offset,
-                        total_bytes: Some(offset),
+                        downloaded_bytes: params.completed_bytes.saturating_add(offset),
+                        total_bytes: progress_total(&params, Some(offset)),
                         speed_bps: 0,
                     },
                 );
                 return Ok(FetchOutcome {
                     filename: resolve_filename(&headers, &params),
+                    bytes: offset,
                 });
             }
             if restart_allowed {
@@ -226,8 +233,8 @@ async fn stream_body(
         report_progress(
             params.progress_tx,
             DownloadProgress {
-                downloaded_bytes: written,
-                total_bytes: total,
+                downloaded_bytes: params.completed_bytes.saturating_add(written),
+                total_bytes: progress_total(params, total),
                 speed_bps,
             },
         );
@@ -238,7 +245,10 @@ async fn stream_body(
     file.sync_all()
         .await
         .map_err(|err| MagnetizeError::io(params.part_path, err))?;
-    Ok(StreamOutcome::Done(FetchOutcome { filename }))
+    Ok(StreamOutcome::Done(FetchOutcome {
+        filename,
+        bytes: written,
+    }))
 }
 
 /// Resolves the final filename: explicit output name, `Content-Disposition`
@@ -258,6 +268,12 @@ fn resolve_filename(headers: &HeaderMap, params: &FetchParams<'_>) -> String {
         return name;
     }
     params.fallback_name.to_owned()
+}
+
+/// The reported total for one member: `None` while streaming a multi-URL
+/// bundle (members have no single-file total), else the member's total.
+fn progress_total(params: &FetchParams<'_>, total: Option<u64>) -> Option<u64> {
+    if params.multi_file { None } else { total }
 }
 
 /// Offloads the blocking `statvfs` disk probe from the Tokio worker threads
