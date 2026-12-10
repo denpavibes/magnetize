@@ -106,7 +106,7 @@ fn tokenize(args: &str) -> Result<Vec<String>, String> {
         }
     }
     if let Some((open, _)) = session {
-        return Err(format!("unclosed quote in '{open}{current}'"));
+        return Err(format!("unclosed quote ({open}) in '{current}'"));
     }
     if !current.is_empty() || quoted {
         tokens.push(current);
@@ -206,37 +206,44 @@ mod tests {
 
     #[test]
     fn tokenizer_keeps_quoted_spaces_and_rejects_bad_quotes() {
-        // Quoted values keep their inner spaces in every flag form.
-        for args in [
-            "https://a.test/x name=\"My Model\"",
-            "https://a.test/x name='My Model'",
-            "https://a.test/x name=\"My Model\"",
-            "https://a.test/x name='My Model'",
-            "https://a.test/x -o \"My Model\"",
-            "https://a.test/x --output 'My Model'",
-            "https://a.test/x —output=\"My Model\"",
-            "https://a.test/x –output='My Model'",
+        // Quoted values keep their inner spaces in every flag form, ASCII
+        // and curly alike.
+        for (args, expected) in [
+            ("https://a.test/x name=\"My Model\"", "My Model"),
+            ("https://a.test/x name='My Model'", "My Model"),
+            ("https://a.test/x name=\u{201c}My Model\u{201d}", "My Model"),
+            ("https://a.test/x name=\u{2018}My Model\u{2019}", "My Model"),
+            ("https://a.test/x -o \"My Model\"", "My Model"),
+            ("https://a.test/x --output \"Foo\"", "Foo"),
+            ("https://a.test/x --output 'My Model'", "My Model"),
+            ("https://a.test/x —output=\"My Model\"", "My Model"),
+            ("https://a.test/x –output='My Model'", "My Model"),
         ] {
             let request = parse_add(args).unwrap();
-            assert_eq!(request.output_name.as_deref(), Some("My Model"), "{args}");
+            assert_eq!(request.output_name.as_deref(), Some(expected), "{args}");
         }
         // A mid-token apostrophe never enters quote mode.
         let request = parse_add("https://a.test/it's-file.gguf").unwrap();
         assert_eq!(request.urls, ["https://a.test/it's-file.gguf"]);
-        // Unclosed and empty quoted values are rejected.
-        let err = parse_add("https://a.test/x --output \"My Model").unwrap_err();
-        assert!(err.contains("unclosed quote"), "{err}");
+        // Unclosed quoted values — ASCII and curly — are rejected.
+        for args in [
+            "https://a.test/x --output \"My Model",
+            "https://a.test/x name=\"My Model",
+            "https://a.test/x name=\u{201c}My Model",
+        ] {
+            let err = parse_add(args).unwrap_err();
+            assert!(err.contains("unclosed quote"), "{args} -> {err}");
+        }
+        // Empty quoted values are rejected.
         for args in [
             "https://a.test/x name=\"\"",
             "https://a.test/x -o ''",
             "https://a.test/x --output \"\"",
-            "https://a.test/x name='My Model",
+            "https://a.test/x name=\u{201c}\u{201d}",
+            "https://a.test/x -o \u{2018}\u{2019}",
         ] {
             let err = parse_add(args).unwrap_err();
-            assert!(
-                err.contains("unclosed quote") || err.contains("must not be empty"),
-                "{args} -> {err}"
-            );
+            assert!(err.contains("must not be empty"), "{args} -> {err}");
         }
     }
 }

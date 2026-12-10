@@ -180,6 +180,96 @@ async fn add_accepts_output_flags_and_bare_urls() {
 }
 
 #[tokio::test]
+async fn add_accepts_every_output_flag_and_quote_form() {
+    let h = Harness::build(vec![common::Outcome::CancelGate], 1);
+    let bot = core(&h);
+    // Space and `=` forms of every flag alias, in ASCII and curly quotes.
+    for args in [
+        "-o short.bin",
+        "-o=glued.bin",
+        "--output=long.bin",
+        "—output em.bin",
+        "—output=emglued.bin",
+        "–output en.bin",
+        "–output=en2.bin",
+        "name=\"My Model\"",
+        "name='My Model'",
+        "name=\u{201c}My Model\u{201d}",
+        "name=\u{2018}My Model\u{2019}",
+        "--output \"Foo\"",
+    ] {
+        let response = bot
+            .on_message(OWNER, &format!("/add https://a.test/x {args}"))
+            .await;
+        assert!(matches!(response, BotResponse::Send { .. }), "{args}");
+    }
+    // Each form queued its own job under the fully unquoted name.
+    let names: Vec<String> = h
+        .manager
+        .list_jobs()
+        .await
+        .iter()
+        .map(|job| job.name.clone())
+        .collect();
+    for expected in [
+        "short.bin",
+        "glued.bin",
+        "long.bin",
+        "em.bin",
+        "emglued.bin",
+        "en.bin",
+        "en2.bin",
+        "My Model",
+        "Foo",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn add_warns_on_bad_quotes_and_keeps_mid_token_apostrophes() {
+    let h = Harness::build(vec![common::Outcome::CancelGate], 2);
+    let bot = core(&h);
+    // Unclosed quotes — ASCII and curly — are friendly warnings.
+    for args in [
+        "/add https://a.test/x name=\"My Model",
+        "/add https://a.test/x name=\u{201c}My Model",
+    ] {
+        let response = bot.on_message(OWNER, args).await;
+        let BotResponse::Send { text, .. } = response else {
+            panic!("expected Send for {args}, got {response:?}");
+        };
+        assert!(text.starts_with("⚠️"), "{text}");
+        assert!(text.contains("unclosed quote"), "{text}");
+    }
+    // Empty quoted values warn about the blank output name.
+    for args in [
+        "/add https://a.test/x name=\u{201c}\u{201d}",
+        "/add https://a.test/x -o \u{2018}\u{2019}",
+    ] {
+        let response = bot.on_message(OWNER, args).await;
+        let BotResponse::Send { text, .. } = response else {
+            panic!("expected Send for {args}, got {response:?}");
+        };
+        assert!(text.starts_with("⚠️"), "{text}");
+        assert!(text.contains("must not be empty"), "{text}");
+    }
+    // None of the failing messages queued anything.
+    assert!(h.manager.list_jobs().await.is_empty());
+    // A mid-token apostrophe in a URL stays literal.
+    let response = bot
+        .on_message(OWNER, "/add https://a.test/it's-file.gguf")
+        .await;
+    assert!(matches!(response, BotResponse::Send { .. }));
+    let jobs = h.manager.list_jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].name, "it's-file.gguf");
+}
+
+#[tokio::test]
 async fn add_rejects_missing_urls_and_bad_schemes() {
     let h = Harness::build(vec![], 1);
     let bot = core(&h);

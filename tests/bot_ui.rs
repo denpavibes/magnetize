@@ -176,6 +176,31 @@ fn job_card_size_prefers_live_total_then_job_records() {
 }
 
 #[test]
+fn unknown_total_pre_seeding_renders_downloaded_bytes_only() {
+    // A multi-URL bundle has no total yet: the downloaded bytes stand in
+    // for the `Progress:` segment in both the card and the status line.
+    let mut partial = job(JobPhase::Downloading);
+    partial.total_bytes = None;
+    partial.downloaded_bytes = 2048;
+    let card = job_card(&partial, None);
+    assert!(card.contains("Progress: 2.0 KB"));
+    assert!(!card.contains("Size:"));
+    assert!(!card.contains("Verify"));
+    let text = status_text(&snapshot(vec![partial]));
+    assert!(text.contains("— 2.0 KB"));
+    assert!(!text.contains("Size:"));
+    assert!(!text.contains("Verify"));
+    // A freshly queued job with nothing downloaded shows no progress line.
+    let mut fresh = job(JobPhase::Queued);
+    fresh.total_bytes = None;
+    fresh.downloaded_bytes = 0;
+    assert!(!job_card(&fresh, None).contains("Progress:"));
+    let fresh_text = status_text(&snapshot(vec![fresh]));
+    assert!(!fresh_text.contains("Progress:"));
+    assert!(fresh_text.ends_with("<code>queued</code>\n"));
+}
+
+#[test]
 fn cancel_texts_describe_the_purge_and_the_completion() {
     let job = job(JobPhase::Downloading);
     let prompt = cancel_prompt_text(&job);
@@ -215,6 +240,8 @@ fn status_text_covers_disk_error_and_empty_branches() {
     assert!(text.contains("unreachable (connection refused &amp; worse)"));
     assert!(text.contains("Size: 1.0 KB"));
     assert!(text.contains("— 7 peers · Up 2.0 KB · Speed 0 B/s · Ratio 2.00"));
+    // The seeding-only `Verify:` stat never reaches the status line either.
+    assert!(!text.contains("Verify"));
 }
 
 #[test]

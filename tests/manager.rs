@@ -91,6 +91,32 @@ async fn mark_seeded_persists_the_full_bundle_size() {
 }
 
 #[tokio::test]
+async fn mark_seeded_promotes_a_missing_total_to_the_artifact_size() {
+    // `success("bundle", false)` emits no progress event at all, so the job
+    // record's `total_bytes` stays `None` from enqueue until `mark_seeded`
+    // promotes it to the artifact's full size — the None → Some transition.
+    let h = Harness::build(vec![success("bundle", false)], 2);
+    let job = h
+        .manager
+        .enqueue(vec![url("one"), url("two")], None)
+        .await
+        .unwrap();
+    let seeded = wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    assert_eq!(seeded.downloaded_bytes, 64);
+    assert_eq!(seeded.total_bytes, Some(64));
+    // The persisted record carries the same promoted size.
+    let saved = h
+        .store
+        .load()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|record| record.id == job.id)
+        .expect("seeded job persisted");
+    assert_eq!(saved.total_bytes, Some(64));
+}
+
+#[tokio::test]
 async fn single_slot_cap_queues_the_second_job_and_delete_unwinds() {
     let h = Harness::build(vec![Outcome::CancelGate], 1);
 

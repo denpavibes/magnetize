@@ -61,6 +61,9 @@ pub(super) fn status_job_line(job: &JobRecord, torrents: &[TorrentStatus]) -> St
             " — {}",
             progress_segment(job.downloaded_bytes, total)
         ));
+    } else if job.downloaded_bytes > 0 {
+        // No total yet (multi-URL bundle): show the downloaded bytes alone.
+        line.push_str(&format!(" — {}", human_bytes(job.downloaded_bytes)));
     }
     if let Some(torrent) = torrent {
         line.push_str(&format!(

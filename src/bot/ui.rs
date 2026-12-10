@@ -131,6 +131,10 @@ pub fn job_card(job: &JobRecord, torrent: Option<&TorrentStatus>) -> String {
             "Progress: {}",
             lines::progress_segment(job.downloaded_bytes, total)
         ));
+    } else if job.downloaded_bytes > 0 {
+        // A bundle/chunked transfer without a known total yet: show the
+        // downloaded bytes alone; a freshly queued job shows nothing.
+        lines.push(format!("Progress: {}", human_bytes(job.downloaded_bytes)));
     }
     if let Some(torrent) = torrent {
         lines.push(format!(
