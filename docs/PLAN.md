@@ -1,158 +1,131 @@
-# Magnetize Implementation Plan
+# Magnetize — Engineering Plan & Phase Tracker
 
-Pure-Rust Telegram bot for VPS-to-BitTorrent transit downloads over spotty LTE links, paired with Transmission via JSON-RPC.
+Pure-Rust Telegram bot and background download manager turning large HTTP/Hugging Face downloads into trackerless v1 BitTorrent seeds on a VPS for resilient segmented transfers over weak LTE links.
 
-## Architectural Invariants
-- **Strict trait boundaries (`src/traits.rs`):** `StateStore`, `Downloader`, `TorrentBuilder`, `TorrentEngine`, and `Notifier` decouple I/O from `JobManager` orchestration.
-- **Verification gate:** Every phase must pass `just check` (`cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo llvm-cov nextest` at >= 85% line coverage across core modules).
-- **Path parity:** Host systemd and two-service Docker Compose share identical paths (`/etc/magnetize/magnetize.toml` and `/var/magnetize/{torrents,downloads,staging,state.json}`) so Transmission hashes staged files in place without path remapping.
-- **Zero-trust bot auth:** Updates from any Telegram `user_id` not listed in `telegram.allowed_user_ids` are dropped silently before command or callback dispatch.
+## Architecture & Core Invariants
 
-## Configuration Schema (`/etc/magnetize/magnetize.toml`)
+### Strict Trait Boundaries (`src/traits.rs`)
+- `StateStore` — atomic JSON persistence with corrupt-file preservation (`src/state.rs`)
+- `Downloader` — resumable HTTP(S) staging, disk-space probing, and deterministic staging cleanup (`src/downloader.rs`, `src/downloader/`)
+- `TorrentBuilder` — pure-Rust BitTorrent v1 bencode encoder, streaming SHA-1 hasher, magnet formatter (`src/torrent.rs`, `src/torrent/`)
+- `TorrentEngine` — Transmission legacy JSON-RPC client (`src/transmission.rs`, `src/transmission/`)
+- `Notifier` — outbound Telegram alerts and `.torrent` document delivery (`src/bot/wire.rs`)
 
+### Non-Negotiable Rules
+- **Pure-Rust TLS only:** `rustls-tls` exclusively; `cargo tree | grep -iE 'openssl-sys|native-tls'` must remain empty.
+- **Zero shelling out in `src/`:** External tools (`transmission-show`, `transmission-daemon`) are permitted ONLY in integration tests under `tests/`.
+- **Module size cap:** Every `.rs` file under `src/` must stay strictly `< 300 LOC`.
+- **Production safety:** Zero `.unwrap()`, `.expect()`, `panic!`, `#[allow(...)]`, `unsafe`, or unguarded blocking I/O on async tasks in production `src/`.
+- **Lock hygiene:** Never hold `Mutex` or `RwLock` guards across `.await` points.
+- **Secret redaction:** Never leak `bot_token`, Transmission `password`, or `X-Transmission-Session-Id` in `Debug`, logs, or errors.
+- **Filesystem safety:** Atomic write-flush-`sync_all`-rename for state and `.torrent` files; hard-link TOCTOU-safe finalization; direct-child containment checks before deletes; symlink-escape rejection.
+- **Test layout:** Public-API/integration suites live in `tests/*.rs`; only tiny inline `#[cfg(test)]` private-helper tests live in `src/`. Zero `*/tests.rs` files inside `src/`.
+- **Verification gate:** `just check` (`cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo llvm-cov nextest --ignore-filename-regex '(src/main\.rs|src/bot/wire\.rs)' --fail-under-lines 85`) must pass cleanly before every commit.
+- **Git commits:** Always use `git commit --no-gpg-sign`, derive `AI-Model` via `/detect-running-model`, subject `<= 50` chars in imperative mood with a trailing period, blank line before body, and `Co-Authored-By` trailer.
+
+### Canonical Configuration Schema (`/etc/magnetize/magnetize.toml`)
 ```toml
 [telegram]
 bot_token = "123456:REPLACE_ME"
 allowed_user_ids = [123456789]
 
 [paths]
-torrents_dir = "/var/magnetize/torrents"    # default
-downloads_dir = "/var/magnetize/downloads"  # default
-staging_dir = "/var/magnetize/staging"      # default
-state_file = "/var/magnetize/state.json"    # default
+torrents_dir = "/var/magnetize/torrents"
+downloads_dir = "/var/magnetize/downloads"
+staging_dir = "/var/magnetize/staging"
+state_file = "/var/magnetize/state.json"
 
 [transmission]
-rpc_url = "http://transmission:9091/transmission/rpc"
-username = "admin"
+rpc_url = "http://transmission:9091/transmission/rpc" # Docker; bare-metal: [http://127.0.0.1:9091/transmission/rpc](http://127.0.0.1:9091/transmission/rpc)
+username = "magnetize"
 password = "REPLACE_ME"
-peer_port = 51413                           # default
-# public_ip = "203.0.113.10"                # optional; auto-detected if omitted
+peer_port = 51413
+# public_ip = "203.0.113.10" # optional; auto-detected via IPv4 lookup if omitted
 
 [download]
-piece_size_kib = 2048                       # default (2 MiB sweet spot for LTE)
-max_concurrent = 2                          # default
-min_free_space_mb = 2048                    # default (pre-flight disk guard)
-retry_attempts = 3                          # default
+max_concurrent = 2
+piece_size_kib = 2048
+min_free_space_mb = 2048
+retry_attempts = 5
 ```
 
 ---
 
-## Phase 0: Harness & Contracts [DONE]
-- [x] `.devcontainer/`, `Cargo.toml`, `justfile`, `.clinerules`
-- [x] `src/domain.rs`, `src/error.rs`, `src/traits.rs`, `src/lib.rs`, `src/main.rs`
-- [x] Baseline `just check` green with pure `rustls` TLS
+## Completed Phases
+
+### Phase 0 — Skeleton, Domain Types & Traits `[DONE]`
+- Established Cargo workspace, `src/error.rs` (`MagnetizeError`), `src/domain.rs` (`JobId`, `JobRecord`, `JobPhase`, `DownloadProgress`, `DiskSpace`, `TorrentArtifact`, `TorrentStatus`, `TransmissionState`, `Notification`), `src/traits.rs`, and `justfile` verification gate.
+
+### Phase 1 — TOML Config & Atomic State Store `[DONE]`
+- `src/config.rs`: TOML parsing, schema defaults, strict validation (whitelist, `http`/`https` `rpc_url`, `peer_port > 0`, `public_ip`, power-of-two `piece_size_kib` in `16..=65536`, `max_concurrent > 0`, non-empty paths), and `"[REDACTED]"` `Debug` masking for `bot_token` and `password`.
+- `src/state.rs`: `JsonStateStore` using unique sibling temp files, `flush` + `sync_all` + atomic rename, and corrupt-JSON backup to `<path>.corrupt.<unix_ts>`.
+
+### Phase 2 — Pure-Rust BitTorrent v1 Builder `[DONE]`
+- `src/torrent.rs`, `src/torrent/{bencode,payload}.rs`: BEP 3 raw-byte-sorted bencode encoder, deterministic single-file & multi-file directory walking with canonical root containment and symlink-escape/loop rejection, bounded 64 KiB streaming SHA-1 hashing inside `spawn_blocking`.
+- Trackerless & public (`announce`, `announce-list`, `private` omitted), BEP 5 textual IP `nodes`, atomic `.torrent` write, RFC 3986 percent-encoded magnet URI with `&x.pe=<ip>:<port>` (IPv6 bracketed). Cross-validated via `transmission-show` in `tests/torrent.rs`.
+
+### Phase 3 — Resumable HTTP Downloader `[DONE]`
+- `src/downloader.rs`, `src/downloader/{fetch,names,staging,transfer}.rs`: `reqwest` 0.12 (`rustls-tls`) + `fs4` 1.1 (`statvfs` in `spawn_blocking`).
+- Handles 301/302/303/307/308 redirects (e.g., Hugging Face -> signed CDN) while preserving `Range` and always re-requesting the original URL on retry/resume.
+- Deterministic `<staging_dir>/<sha1>/<index>.part` staging, `206` (`Content-Range` validated) / `200` (truncate after disk guard) / `416` handling, exponential backoff retries on `408`/`429`/`5xx`/transport errors, cooperative `CancellationToken`, non-blocking `try_send` progress, RFC 5987 `Content-Disposition` + original-URL basename fallback, single-file hard-link TOCTOU-safe finalization, and multi-URL bundling with duplicate-filename disambiguation.
+
+### Phase 4 — Transmission JSON-RPC Client `[DONE]`
+- `src/transmission.rs`, `src/transmission/{rpc,status}.rs`: legacy Transmission RPC (`method`/`arguments`, no `"tag": false`) compatible with Transmission 3.x / 4.0.x / 4.1.x.
+- Cached `X-Transmission-Session-Id` behind `RwLock` (never held across `.await`), single-retry `409 Conflict` handshake, optional Basic Auth, `set_sensitive(true)` headers, `Debug` secret redaction, full `TorrentEngine` methods (`add_torrent`, `list_torrents`, `get_torrent`, `start_torrent`, `stop_torrent`, `verify_torrent`, `remove_torrent`), plus live `#[ignore]` `transmission-daemon` smoke test in `tests/transmission.rs`.
+
+### Phase 5 — Job Manager, Telegram Bot & Binary Wiring `[DONE]`
+- `src/manager.rs`, `src/manager/{transitions,controls,input,pipeline}.rs`: `Semaphore`-bounded `JobManager`, serialized `persist_lock`, generation-guarded worker lifecycle (`Queued -> Downloading -> Hashing -> Seeding`), startup `recover()`, graceful `shutdown()`, resilient `status_snapshot()`.
+- `src/bot/{mod,callback,errors,keyboard,parser,ui,wire}.rs` + `src/main.rs`: silent whitelist drop on unauthorized messages & callbacks, compact `<= 64`-byte callback codec, 2-step delete confirmation, HTML escaping & Telegram length budgeting, token-redacting `TolerantErrorHandler`, dynamic chat routing, optional IPv4 auto-detection on startup.
+
+### Phase 6 & 6.1 — Packaging, Hardening & Test Alignment (`v0.1.0`) `[DONE]`
+- Multi-stage `Dockerfile`, `.dockerignore`, two-service `docker-compose.yml` (`lscr.io/linuxserver/transmission` + `magnetize` sharing `/var/magnetize/downloads`, WebUI locked to `127.0.0.1:9091`), `.env.example`, hardened `deploy/magnetize.service` (`SupplementaryGroups=magnetize`, `ProtectSystem=strict`), `config/magnetize.example.toml` + automated config test, operational `README.md`.
+- Phase 6.1 relocated `src/bot/ui/tests.rs` to `tests/bot_ui.rs` (`pub mod ui;`), leaving zero `tests.rs` files under `src/`. Released as `v0.1.0`.
+
+### Phase 7 — Pre-Seeding Cancel Cleanup & Race Fix `[DONE]`
+- Added `Downloader::cleanup_staging` with strict direct-child containment (`is_direct_child`), preserving `.part` files on `pause()` while purging staging on permanent pre-seeding delete/cancel.
+- Added `src/manager/cleanup.rs` closing download-to-hashing and error-vs-delete finalization races so orphaned files, bundle directories, `.torrent` files, and daemon torrents are never stranded in `/var/magnetize/downloads`.
+
+### Phase 8 — Pre-Seeding Cancel UI, Seeding Stats & Dockerfile Fix (`v0.1.1`) `[DONE]`
+- Split pre-seeding `[Cancel]` (`c:`, `cc:`, `cx:`) from seeding `[Delete]` (`d:`, `dt:`, `da:`, `dx:`) with atomic `JobManager::cancel_pre_seeding` stale-transition guard.
+- Wired live `TorrentStatus` into `job_card` and `/status` to render upload `Speed` and deterministic `Ratio` (`uploaded_ever / total_size`).
+- Fixed `Dockerfile` stub-binary caching by purging `.fingerprint/*magnetize*`, touching `src/lib.rs` & `src/main.rs`, and asserting `./target/release/magnetize --help | grep -q -- '--config'` at build time. Released as `v0.1.1`.
 
 ---
 
-## Phase 1: Config & Atomic State Store
-**Targets:** `src/config.rs`, `src/state.rs`, export in `src/lib.rs` (leave `src/main.rs` untouched until Phase 5).
+## Active / Upcoming Phase
 
-### Deliverables
-- **`src/config.rs`:**
-  - Serde structs: `Config`, `TelegramConfig`, `PathsConfig`, `TransmissionConfig`, `DownloadConfig` with defaults matching the schema above.
-  - `Config::from_str(raw: &str) -> Result<Self>` and `Config::load(path: &Path) -> Result<Self>`.
-  - `Config::validate(&self) -> Result<()>` rejecting:
-    - empty/whitespace `bot_token` or empty `allowed_user_ids`
-    - invalid `rpc_url` (must parse via `url::Url` with `http` or `https` scheme)
-    - `peer_port == 0`
-    - invalid `public_ip` (when `Some`, must parse as `std::net::IpAddr`)
-    - `piece_size_kib` outside `16..=65536` or not a power of two
-    - `max_concurrent == 0`
-    - empty path values in `[paths]`
-  - Custom `Debug` implementations on `TelegramConfig` and `TransmissionConfig` that redact `bot_token` and `password` as `"[REDACTED]"`.
-- **`src/state.rs`:**
-  - `JsonStateStore { path: PathBuf }` implementing `StateStore` (`src/traits.rs`).
-  - `load()`: returns `Ok(Vec::new())` if `state_file` does not exist. If the file exists but contains corrupt JSON, renames it to `<state_file>.corrupt.<unix_ts>` (preserving evidence), logs a `tracing::warn!`, and returns `Ok(Vec::new())` so the daemon does not crash-loop.
-  - `save(jobs)`: creates parent directories if needed, serializes pretty JSON, writes to a sibling temporary file (`.<filename>.tmp.<uuid>`), calls `sync_all()`, and atomically renames over `self.path`. Cleans up temp file on error.
+### Phase 9 — Multi-File Progress, Quote/Name Parser & Seeding Card Polish (`v0.1.2`) `[NEXT]`
 
-### Behavioral Tests Required
-- Valid full config and minimal config (verifying all defaults apply).
-- Every validation failure branch returns `MagnetizeError::Config`.
-- `Debug` formatting never contains raw `bot_token` or `password`.
-- `JsonStateStore`: missing file returns empty vec; save/load round-trip; overwriting existing state replaces cleanly without leftover `.tmp` files; corrupt JSON triggers backup file creation and returns empty vec; unwritable path returns `MagnetizeError::Io`.
+**Goal:** Address real-world multi-file and Telegram UX friction observed during `v0.1.1` VPS usage without altering persistence/RPC schemas or breaking any existing invariants.
 
----
+1. **Cancel button icon (`src/bot/keyboard.rs`):**
+   - Replace `⏳` with `❌` on pre-seeding Cancel buttons (`❌ Cancel` and `❌ Confirm Cancel`).
 
-## Phase 2: Pure-Rust Torrent Builder
-**Targets:** `src/torrent.rs`, export in `src/lib.rs`.
+2. **Telegram-friendly naming & quote-aware `/add` parser (`src/bot/parser.rs`, `/help` text):**
+   - Support dash-free `name=<value>` alongside `-o <value>`, `-o=<value>`, `--output <value>`, and `--output=<value>`.
+   - Treat Telegram auto-typography em-dash/en-dash variants (`—output`, `–output`, both space and `=` forms) as aliases for `--output`.
+   - Implement a quote-aware tokenizer that strips matching enclosing quotes (`"..."`, `'...'`, `“...”`, `‘...’`) at the start of a token or immediately after `=` in name flags, preserving internal spaces (e.g., `--output "Foo"` -> `Foo`, NEVER `_Foo_`; `name="My Model"` -> `My Model`).
+   - Reject unclosed quotes and empty quoted names (`""`, `name=""`, `-o ""`) cleanly.
+   - Never trigger quote mode on mid-token apostrophes/quotes inside unquoted URLs (e.g., `https://example.com/it's-file.gguf`).
 
-### Deliverables
-- `V1TorrentBuilder` implementing `TorrentBuilder`.
-- Minimal pure-Rust bencode encoder supporting integers, byte strings, lists, and lexicographically sorted dictionaries.
-- Supports both single-file payloads and multi-file directories (deterministic sorted relative paths; rejects empty directories or symlinks escaping the payload root).
-- Computes SHA-1 piece hashes across piece boundaries (`piece_size_kib * 1024`) and SHA-1 `info_hash` over the exact bencoded `info` dictionary.
-- Trackerless (omits `announce`), public (omits `private`), embeds `nodes = [[public_ip, peer_port]]` when `public_ip` is provided.
-- Writes `<name>.torrent` atomically into `torrents_dir` and returns `TorrentArtifact` with `magnet:?xt=urn:btih:<hex>&dn=<encoded>[&x.pe=<ip>:<port>]` (bracketing IPv6 addresses).
+3. **Seeding card cleanup (`src/bot/ui.rs` — stay strictly `< 300 LOC`, split submodule if needed):**
+   - Remove `Verify: <pct>%` from both `job_card` and `status_job_line`, leaving `Peers`, `Up`, `Speed`, and `Ratio`.
+   - When `job.info_hash.is_some()` (seeding or paused-while-seeding), render `Size: <human_bytes>` instead of `Progress: X / X (100%)`, preferring live `TorrentStatus.total_size` when `> 0` and falling back to `job.total_bytes.unwrap_or(job.downloaded_bytes)`.
+   - Keep `Progress:` for pre-seeding jobs (`job.info_hash.is_none()`).
 
-### Behavioral Tests Required
-- Known bencode test vectors (strings, ints, nested dicts with sorted keys).
-- Single-file and multi-file directory torrent creation; piece count and hash verification.
-- Magnet URI formatting with IPv4, IPv6, special characters in filenames, and omitted `public_ip`.
-- Integration test (run in DevContainer) validating generated `.torrent` against `transmission-show` hash and file listing.
+4. **Multi-file bundle progress & persisted total size (`src/downloader.rs`, `src/downloader/fetch.rs`, `src/manager/transitions.rs`):**
+   - Track `completed_bytes: u64` across completed files in multi-URL jobs (`urls.len() > 1`), emitting monotonically increasing `downloaded_bytes = completed_bytes.saturating_add(file_downloaded)` and `total_bytes = None` during multi-URL streaming (keeping single-URL `total_bytes: Some(...)` unchanged).
+   - In `mark_seeded`, set `job.downloaded_bytes = artifact.total_size` and `job.total_bytes = Some(artifact.total_size)` so `state.json` permanently records the full multi-file bundle size.
 
----
+5. **Cosmetic hygiene, docs & release bump:**
+   - Ensure `Dockerfile` and `README.md` end with a trailing newline (`\n`).
+   - Update `README.md` and `/help` with `name=<value>`, quoted names, `❌ Cancel`, and updated seeding card fields.
+   - Bump `Cargo.toml` `package.version` from `"0.1.1"` to `"0.1.2"` and update `Cargo.lock` (zero dependency changes).
 
-## Phase 3: Resumable HTTP Downloader
-**Targets:** `src/downloader.rs`, export in `src/lib.rs`.
-
-### Deliverables
-- `HttpDownloader` implementing `Downloader` using `reqwest` 0.12 (`rustls-tls`).
-- Filename resolution order: explicit `output_name` -> `Content-Disposition` filename -> URL path basename -> fallback; strict sanitization rejecting `/`, `\`, `..`, NUL, or empty names (`MagnetizeError::InvalidInput`).
-- Pre-flight disk guard via `fs4` checking `Content-Length` + `min_free_space_mb` against `available_space`.
-- Streaming download to `.part` file with `Range: bytes=<offset>-` resume handling `206 Partial Content`, `200 OK` (truncate & restart), and `416 Range Not Satisfiable`.
-- Exponential backoff retries (`retry_attempts`) on transient network/5xx failures; immediate fail on 4xx.
-- Cooperative `CancellationToken` pausing cleanly while preserving `.part` files; multi-URL bundling into a single staged directory before atomic move to `downloads_dir`.
-
-### Behavioral Tests Required (`wiremock` + `tempfile`)
-- Fresh single-file download and progress channel updates.
-- Mid-stream interruption followed by `206 Partial Content` resume assembling exact original bytes.
-- Server ignoring `Range` (`200 OK`) truncates `.part` and succeeds without file corruption.
-- `404`/`403` fail immediately without retry; `503` retries and succeeds.
-- Cancellation via `CancellationToken` returns `MagnetizeError::Cancelled` and leaves `.part` intact.
-- Multi-URL download bundles all files into one folder; path-traversal `output_name` rejected; insufficient disk space returns `MagnetizeError::InsufficientDiskSpace`.
-
----
-
-## Phase 4: Transmission JSON-RPC Client
-**Targets:** `src/transmission.rs`, export in `src/lib.rs`.
-
-### Deliverables
-- `TransmissionClient` implementing `TorrentEngine`.
-- HTTP Basic Auth + `RwLock<Option<String>>` caching `X-Transmission-Session-Id` with transparent single retry on `409 Conflict`.
-- Typed RPC methods: `torrent-add` (base64 metainfo + `download-dir`, handling `torrent-added` and `torrent-duplicate`), `torrent-get`, `torrent-start`, `torrent-stop`, `torrent-verify`, `torrent-remove` (`delete-local-data`).
-- Maps Transmission integer status codes cleanly to `TransmissionState`.
-
-### Behavioral Tests Required (`wiremock` + optional DevContainer integration test)
-- Cold `409 Conflict` handshake stores session ID and retries successfully; subsequent call reuses cached header.
-- Non-`"success"` RPC result maps to `MagnetizeError::Transmission`.
-- `401 Unauthorized` and malformed JSON responses return typed errors.
-- Full coverage of `add`, `list`, `get` (found & `None`), `start`, `stop`, `verify`, `remove(false/true)`.
-- `#[ignore]` integration test against local DevContainer `transmission-daemon`.
-
----
-
-## Phase 5: Job Manager & Telegram Bot UI
-**Targets:** `src/manager.rs`, `src/bot/mod.rs`, `src/bot/wire.rs`, `src/main.rs`.
-
-### Deliverables
-- **`src/manager.rs`:** `JobManager` owning concurrency semaphore (`max_concurrent`), active `CancellationToken` map, state persistence via `StateStore`, and pipeline execution (`Queued -> Downloading -> Hashing -> Seeding`, plus `Paused` and `Failed`). Startup recovery transitions stale `Downloading`/`Hashing` records safely to `Paused`.
-- **`src/bot/mod.rs`:** Pure, testable handler/router logic:
-  - Whitelist guard rejecting unauthorized `user_id`s silently.
-  - `/add` (single URL, multi-line URLs, optional custom filename), `/status` / `/list` (active downloads, Transmission torrents, VPS free disk space).
-  - Inline keyboard builders and callback decoder: Pause, Resume, Refresh, Magnet, Cancel/Delete with 2-step confirmation (`Torrent Only` / `Torrent + Files` / `Cancel`).
-- **`src/bot/wire.rs` & `src/main.rs`:** Thin `teloxide` dispatcher, `TelegramNotifier` sending lifecycle notifications and attaching `.torrent` files on `TorrentReady`, public IP auto-detection fallback when `public_ip` is unset, graceful shutdown.
-
-### Behavioral Tests Required
-- Mocked `JobManager` tests covering happy path (download -> torrent build -> Transmission add/verify -> `TorrentReady` notification), pause/resume, delete (with and without local data), failure notification, and startup recovery.
-- Bot router tests covering unauthorized user drop, `/add` parsing (single, multi-URL, custom name, invalid URL), callback routing, and 2-step delete confirmation.
-
----
-
-## Phase 6: Packaging, Hardening & Final QA
-**Targets:** `Dockerfile`, `docker-compose.yml`, `deploy/magnetize.service`, `config/magnetize.example.toml`, `README.md`.
-
-### Deliverables
-- Multi-stage `Dockerfile` (`rust:1-bookworm` -> `debian:bookworm-slim` with `ca-certificates` only, non-root user).
-- Two-service `docker-compose.yml` (`lscr.io/linuxserver/transmission` + `magnetize`) sharing `/var/magnetize/downloads` and UID/GID.
-- Hardened `deploy/magnetize.service` (`ProtectSystem=strict`, `NoNewPrivileges=true`, `ReadWritePaths=/var/magnetize`, `Restart=on-failure`).
-- Antigravity final security & edge-case audit across the entire codebase.
+6. **Acceptance & Tests:**
+   - `tests/bot.rs`: `name=`, `-o`, `--output`, `—output`, `–output`, ASCII & curly quotes, spaces inside quotes, unclosed/empty quote errors, URL with apostrophe, `❌ Cancel` / `❌ Confirm Cancel` labels.
+   - `tests/bot_ui.rs`: no `Verify:` anywhere; seeding cards show `Size:` (preferring live `TorrentStatus.total_size`) without `Progress:`; pre-seeding cards keep `Progress:`.
+   - `tests/downloader.rs`: multi-URL progress increases monotonically across files up to `file1.len() + file2.len()` with `total_bytes == None`.
+   - `tests/manager.rs`: `mark_seeded` persists `artifact.total_size` into `downloaded_bytes` and `total_bytes` even when prior progress ticks were smaller.
+   - Gates: `just check` green (`>= 85%` line coverage), `cargo build --release --locked` + `--config` guard, `cargo nextest run --test transmission --run-ignored ignored-only` with zero orphan daemons, `cargo tree` free of `openssl-sys`/`native-tls`, and all `src/` files `< 300 LOC`.
+   
