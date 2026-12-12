@@ -90,42 +90,20 @@ retry_attempts = 5
 - Wired live `TorrentStatus` into `job_card` and `/status` to render upload `Speed` and deterministic `Ratio` (`uploaded_ever / total_size`).
 - Fixed `Dockerfile` stub-binary caching by purging `.fingerprint/*magnetize*`, touching `src/lib.rs` & `src/main.rs`, and asserting `./target/release/magnetize --help | grep -q -- '--config'` at build time. Released as `v0.1.1`.
 
+### Phase 9 — Multi-File Progress, Quote/Name Parser & Seeding Card Polish (`v0.1.2`) `[DONE]`
+- `❌ Cancel` / `❌ Confirm Cancel` icons on pre-seeding buttons, replacing `⏳`.
+- Quote-aware `/add` parser: dash-free `name=<value>` and Telegram auto-typography em/en-dash `—output`/`–output` aliases, matching-quote stripping (ASCII & curly) preserving internal spaces, clean rejection of unclosed/empty quoted names, and no quote mode on mid-token apostrophes inside unquoted URLs.
+- Seeding card cleanup: `Size:` segment (preferring live `TorrentStatus.total_size`) replaces `Progress:` when `info_hash` is set, `Verify:` removed from card and `/status` job lines; pre-seeding cards keep `Progress:`.
+- Multi-file bundle progress: monotonically increasing `downloaded_bytes = completed_bytes + file_downloaded` with `total_bytes: None` during multi-URL streaming, and `mark_seeded` persisting `artifact.total_size` into `downloaded_bytes`/`total_bytes` for `state.json`.
+- Hygiene: trailing newlines on `Dockerfile`/`README.md`, README & `/help` updates, and `package.version` bump to `0.1.2`.
+
+### Phase 9.1 — Human-Readable Insufficient Disk Space Errors (`v0.1.2`) `[DONE]`
+- Moved `human_bytes` from `src/bot/ui.rs` to `src/error.rs` (re-exported from the bot UI) so the error layer never depends on `crate::bot`; `magnetize::bot::ui::human_bytes` stays source-compatible.
+- `InsufficientDiskSpace` now renders both byte counts in human-readable units, appending `(short by ...)` from the saturating difference when the rounded labels collide (e.g. 3.1 GB vs 3.1 GB), keeping the numeric struct fields unchanged. Released as `v0.1.2`.
+
 ---
 
 ## Active / Upcoming Phase
 
-### Phase 9 — Multi-File Progress, Quote/Name Parser & Seeding Card Polish (`v0.1.2`) `[NEXT]`
-
-**Goal:** Address real-world multi-file and Telegram UX friction observed during `v0.1.1` VPS usage without altering persistence/RPC schemas or breaking any existing invariants.
-
-1. **Cancel button icon (`src/bot/keyboard.rs`):**
-   - Replace `⏳` with `❌` on pre-seeding Cancel buttons (`❌ Cancel` and `❌ Confirm Cancel`).
-
-2. **Telegram-friendly naming & quote-aware `/add` parser (`src/bot/parser.rs`, `/help` text):**
-   - Support dash-free `name=<value>` alongside `-o <value>`, `-o=<value>`, `--output <value>`, and `--output=<value>`.
-   - Treat Telegram auto-typography em-dash/en-dash variants (`—output`, `–output`, both space and `=` forms) as aliases for `--output`.
-   - Implement a quote-aware tokenizer that strips matching enclosing quotes (`"..."`, `'...'`, `“...”`, `‘...’`) at the start of a token or immediately after `=` in name flags, preserving internal spaces (e.g., `--output "Foo"` -> `Foo`, NEVER `_Foo_`; `name="My Model"` -> `My Model`).
-   - Reject unclosed quotes and empty quoted names (`""`, `name=""`, `-o ""`) cleanly.
-   - Never trigger quote mode on mid-token apostrophes/quotes inside unquoted URLs (e.g., `https://example.com/it's-file.gguf`).
-
-3. **Seeding card cleanup (`src/bot/ui.rs` — stay strictly `< 300 LOC`, split submodule if needed):**
-   - Remove `Verify: <pct>%` from both `job_card` and `status_job_line`, leaving `Peers`, `Up`, `Speed`, and `Ratio`.
-   - When `job.info_hash.is_some()` (seeding or paused-while-seeding), render `Size: <human_bytes>` instead of `Progress: X / X (100%)`, preferring live `TorrentStatus.total_size` when `> 0` and falling back to `job.total_bytes.unwrap_or(job.downloaded_bytes)`.
-   - Keep `Progress:` for pre-seeding jobs (`job.info_hash.is_none()`).
-
-4. **Multi-file bundle progress & persisted total size (`src/downloader.rs`, `src/downloader/fetch.rs`, `src/manager/transitions.rs`):**
-   - Track `completed_bytes: u64` across completed files in multi-URL jobs (`urls.len() > 1`), emitting monotonically increasing `downloaded_bytes = completed_bytes.saturating_add(file_downloaded)` and `total_bytes = None` during multi-URL streaming (keeping single-URL `total_bytes: Some(...)` unchanged).
-   - In `mark_seeded`, set `job.downloaded_bytes = artifact.total_size` and `job.total_bytes = Some(artifact.total_size)` so `state.json` permanently records the full multi-file bundle size.
-
-5. **Cosmetic hygiene, docs & release bump:**
-   - Ensure `Dockerfile` and `README.md` end with a trailing newline (`\n`).
-   - Update `README.md` and `/help` with `name=<value>`, quoted names, `❌ Cancel`, and updated seeding card fields.
-   - Bump `Cargo.toml` `package.version` from `"0.1.1"` to `"0.1.2"` and update `Cargo.lock` (zero dependency changes).
-
-6. **Acceptance & Tests:**
-   - `tests/bot.rs`: `name=`, `-o`, `--output`, `—output`, `–output`, ASCII & curly quotes, spaces inside quotes, unclosed/empty quote errors, URL with apostrophe, `❌ Cancel` / `❌ Confirm Cancel` labels.
-   - `tests/bot_ui.rs`: no `Verify:` anywhere; seeding cards show `Size:` (preferring live `TorrentStatus.total_size`) without `Progress:`; pre-seeding cards keep `Progress:`.
-   - `tests/downloader.rs`: multi-URL progress increases monotonically across files up to `file1.len() + file2.len()` with `total_bytes == None`.
-   - `tests/manager.rs`: `mark_seeded` persists `artifact.total_size` into `downloaded_bytes` and `total_bytes` even when prior progress ticks were smaller.
-   - Gates: `just check` green (`>= 85%` line coverage), `cargo build --release --locked` + `--config` guard, `cargo nextest run --test transmission --run-ignored ignored-only` with zero orphan daemons, `cargo tree` free of `openssl-sys`/`native-tls`, and all `src/` files `< 300 LOC`.
+_No phase is currently active — the next phase will be planned here after the `v0.1.2` release._
    
