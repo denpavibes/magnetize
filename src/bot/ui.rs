@@ -9,6 +9,8 @@ use crate::{
     manager::StatusSnapshot,
 };
 
+pub use crate::error::human_bytes;
+
 /// Telegram's hard message-text limit.
 pub const MESSAGE_LIMIT: usize = 4096;
 
@@ -91,22 +93,6 @@ pub fn truncate_escaped(raw: &str, limit: usize) -> String {
     }
     out.push('…');
     out
-}
-
-/// Formats a byte count with binary steps and SI-ish unit labels.
-pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
 }
 
 fn percent(done: u64, total: u64) -> u64 {
