@@ -57,53 +57,97 @@ retry_attempts = 5
 - Established Cargo workspace, `src/error.rs` (`MagnetizeError`), `src/domain.rs` (`JobId`, `JobRecord`, `JobPhase`, `DownloadProgress`, `DiskSpace`, `TorrentArtifact`, `TorrentStatus`, `TransmissionState`, `Notification`), `src/traits.rs`, and `justfile` verification gate.
 
 ### Phase 1 — TOML Config & Atomic State Store `[DONE]`
-- `src/config.rs`: TOML parsing, schema defaults, strict validation (whitelist, `http`/`https` `rpc_url`, `peer_port > 0`, `public_ip`, power-of-two `piece_size_kib` in `16..=65536`, `max_concurrent > 0`, non-empty paths), and `"[REDACTED]"` `Debug` masking for `bot_token` and `password`.
-- `src/state.rs`: `JsonStateStore` using unique sibling temp files, `flush` + `sync_all` + atomic rename, and corrupt-JSON backup to `<path>.corrupt.<unix_ts>`.
+- `src/config.rs`: TOML parsing, schema defaults, strict validation, and `"[REDACTED]"` `Debug` masking for `bot_token` and `password`.
+- `src/state.rs`: `JsonStateStore` with unique sibling temp files, `flush` + `sync_all` + atomic rename, and corrupt-JSON backup.
 
 ### Phase 2 — Pure-Rust BitTorrent v1 Builder `[DONE]`
-- `src/torrent.rs`, `src/torrent/{bencode,payload}.rs`: BEP 3 raw-byte-sorted bencode encoder, deterministic single-file & multi-file directory walking with canonical root containment and symlink-escape/loop rejection, bounded 64 KiB streaming SHA-1 hashing inside `spawn_blocking`.
-- Trackerless & public (`announce`, `announce-list`, `private` omitted), BEP 5 textual IP `nodes`, atomic `.torrent` write, RFC 3986 percent-encoded magnet URI with `&x.pe=<ip>:<port>` (IPv6 bracketed). Cross-validated via `transmission-show` in `tests/torrent.rs`.
+- `src/torrent.rs`, `src/torrent/{bencode,payload}.rs`: BEP 3 raw-byte-sorted bencode encoder, deterministic single/multi-file directory walking with symlink-escape rejection, 64 KiB streaming SHA-1 hashing in `spawn_blocking`, trackerless/public metadata with BEP 5 textual IP `nodes`, and `&x.pe` magnet formatting.
 
 ### Phase 3 — Resumable HTTP Downloader `[DONE]`
-- `src/downloader.rs`, `src/downloader/{fetch,names,staging,transfer}.rs`: `reqwest` 0.12 (`rustls-tls`) + `fs4` 1.1 (`statvfs` in `spawn_blocking`).
-- Handles 301/302/303/307/308 redirects (e.g., Hugging Face -> signed CDN) while preserving `Range` and always re-requesting the original URL on retry/resume.
-- Deterministic `<staging_dir>/<sha1>/<index>.part` staging, `206` (`Content-Range` validated) / `200` (truncate after disk guard) / `416` handling, exponential backoff retries on `408`/`429`/`5xx`/transport errors, cooperative `CancellationToken`, non-blocking `try_send` progress, RFC 5987 `Content-Disposition` + original-URL basename fallback, single-file hard-link TOCTOU-safe finalization, and multi-URL bundling with duplicate-filename disambiguation.
+- `src/downloader.rs`, `src/downloader/{fetch,names,staging,transfer}.rs`: `reqwest` 0.12 (`rustls-tls`) + `fs4` 1.1 (`statvfs` in `spawn_blocking`), 302 redirect handling with `Range` preservation and original-URL refresh, deterministic `<staging>/<sha1>/<index>.part` resume (`206`/`200`/`416`), exponential backoff retries, cooperative `CancellationToken`, RFC 5987 `Content-Disposition`, and TOCTOU-safe hard-link finalization.
 
 ### Phase 4 — Transmission JSON-RPC Client `[DONE]`
-- `src/transmission.rs`, `src/transmission/{rpc,status}.rs`: legacy Transmission RPC (`method`/`arguments`, no `"tag": false`) compatible with Transmission 3.x / 4.0.x / 4.1.x.
-- Cached `X-Transmission-Session-Id` behind `RwLock` (never held across `.await`), single-retry `409 Conflict` handshake, optional Basic Auth, `set_sensitive(true)` headers, `Debug` secret redaction, full `TorrentEngine` methods (`add_torrent`, `list_torrents`, `get_torrent`, `start_torrent`, `stop_torrent`, `verify_torrent`, `remove_torrent`), plus live `#[ignore]` `transmission-daemon` smoke test in `tests/transmission.rs`.
+- `src/transmission.rs`, `src/transmission/{rpc,status}.rs`: legacy Transmission RPC compatible with 3.x/4.0.x/4.1.x, cached `X-Transmission-Session-Id` with single `409` retry, Basic Auth + `set_sensitive(true)` headers, secret redaction, and live `#[ignore]` `transmission-daemon` smoke test.
 
 ### Phase 5 — Job Manager, Telegram Bot & Binary Wiring `[DONE]`
-- `src/manager.rs`, `src/manager/{transitions,controls,input,pipeline}.rs`: `Semaphore`-bounded `JobManager`, serialized `persist_lock`, generation-guarded worker lifecycle (`Queued -> Downloading -> Hashing -> Seeding`), startup `recover()`, graceful `shutdown()`, resilient `status_snapshot()`.
-- `src/bot/{mod,callback,errors,keyboard,parser,ui,wire}.rs` + `src/main.rs`: silent whitelist drop on unauthorized messages & callbacks, compact `<= 64`-byte callback codec, 2-step delete confirmation, HTML escaping & Telegram length budgeting, token-redacting `TolerantErrorHandler`, dynamic chat routing, optional IPv4 auto-detection on startup.
+- `src/manager.rs`, `src/manager/{transitions,controls,input,pipeline}.rs`: `Semaphore`-bounded `JobManager`, serialized `persist_lock`, generation-guarded lifecycle, `recover()`, `shutdown()`, resilient `status_snapshot()`.
+- `src/bot/{mod,callback,errors,keyboard,parser,ui,wire}.rs` + `src/main.rs`: silent whitelist drop, `<= 64`-byte callback codec, 2-step delete confirmation, HTML escaping & length budgeting, token-redacting error handler, dynamic chat routing, and optional IPv4 auto-detection.
 
 ### Phase 6 & 6.1 — Packaging, Hardening & Test Alignment (`v0.1.0`) `[DONE]`
-- Multi-stage `Dockerfile`, `.dockerignore`, two-service `docker-compose.yml` (`lscr.io/linuxserver/transmission` + `magnetize` sharing `/var/magnetize/downloads`, WebUI locked to `127.0.0.1:9091`), `.env.example`, hardened `deploy/magnetize.service` (`SupplementaryGroups=magnetize`, `ProtectSystem=strict`), `config/magnetize.example.toml` + automated config test, operational `README.md`.
-- Phase 6.1 relocated `src/bot/ui/tests.rs` to `tests/bot_ui.rs` (`pub mod ui;`), leaving zero `tests.rs` files under `src/`. Released as `v0.1.0`.
+- Multi-stage `Dockerfile`, `.dockerignore`, two-service `docker-compose.yml`, `.env.example`, hardened `deploy/magnetize.service`, `config/magnetize.example.toml`, `README.md`, and relocation of `src/bot/ui/tests.rs` to `tests/bot_ui.rs`. Released as `v0.1.0`.
 
 ### Phase 7 — Pre-Seeding Cancel Cleanup & Race Fix `[DONE]`
-- Added `Downloader::cleanup_staging` with strict direct-child containment (`is_direct_child`), preserving `.part` files on `pause()` while purging staging on permanent pre-seeding delete/cancel.
-- Added `src/manager/cleanup.rs` closing download-to-hashing and error-vs-delete finalization races so orphaned files, bundle directories, `.torrent` files, and daemon torrents are never stranded in `/var/magnetize/downloads`.
+- Added `Downloader::cleanup_staging` with strict direct-child containment (`is_direct_child`), preserving `.part` files on `pause()` while purging staging on permanent cancel/delete, and `src/manager/cleanup.rs` closing download-to-hashing and error-vs-delete finalization races.
 
 ### Phase 8 — Pre-Seeding Cancel UI, Seeding Stats & Dockerfile Fix (`v0.1.1`) `[DONE]`
-- Split pre-seeding `[Cancel]` (`c:`, `cc:`, `cx:`) from seeding `[Delete]` (`d:`, `dt:`, `da:`, `dx:`) with atomic `JobManager::cancel_pre_seeding` stale-transition guard.
-- Wired live `TorrentStatus` into `job_card` and `/status` to render upload `Speed` and deterministic `Ratio` (`uploaded_ever / total_size`).
-- Fixed `Dockerfile` stub-binary caching by purging `.fingerprint/*magnetize*`, touching `src/lib.rs` & `src/main.rs`, and asserting `./target/release/magnetize --help | grep -q -- '--config'` at build time. Released as `v0.1.1`.
+- Split pre-seeding `[Cancel]` (`c:`, `cc:`, `cx:`) from seeding `[Delete]` (`d:`, `dt:`, `da:`, `dx:`) with atomic `JobManager::cancel_pre_seeding` guard, wired live `TorrentStatus` `Speed` and `Ratio` into cards and `/status`, and fixed `Dockerfile` stub-binary caching with a build-time `--config` guard. Released as `v0.1.1`.
 
-### Phase 9 — Multi-File Progress, Quote/Name Parser & Seeding Card Polish (`v0.1.2`) `[DONE]`
-- `❌ Cancel` / `❌ Confirm Cancel` icons on pre-seeding buttons, replacing `⏳`.
-- Quote-aware `/add` parser: dash-free `name=<value>` and Telegram auto-typography em/en-dash `—output`/`–output` aliases, matching-quote stripping (ASCII & curly) preserving internal spaces, clean rejection of unclosed/empty quoted names, and no quote mode on mid-token apostrophes inside unquoted URLs.
-- Seeding card cleanup: `Size:` segment (preferring live `TorrentStatus.total_size`) replaces `Progress:` when `info_hash` is set, `Verify:` removed from card and `/status` job lines; pre-seeding cards keep `Progress:`.
-- Multi-file bundle progress: monotonically increasing `downloaded_bytes = completed_bytes + file_downloaded` with `total_bytes: None` during multi-URL streaming, and `mark_seeded` persisting `artifact.total_size` into `downloaded_bytes`/`total_bytes` for `state.json`.
-- Hygiene: trailing newlines on `Dockerfile`/`README.md`, README & `/help` updates, and `package.version` bump to `0.1.2`.
-
-### Phase 9.1 — Human-Readable Insufficient Disk Space Errors (`v0.1.2`) `[DONE]`
-- Moved `human_bytes` from `src/bot/ui.rs` to `src/error.rs` (re-exported from the bot UI) so the error layer never depends on `crate::bot`; `magnetize::bot::ui::human_bytes` stays source-compatible.
-- `InsufficientDiskSpace` now renders both byte counts in human-readable units, appending `(short by ...)` from the saturating difference when the rounded labels collide (e.g. 3.1 GB vs 3.1 GB), keeping the numeric struct fields unchanged. Released as `v0.1.2`.
+### Phase 9 & 9.1 — Multi-File Progress, Quote/Name Parser & Human Disk Errors (`v0.1.2`) `[DONE]`
+- Updated pre-seeding Cancel buttons to `❌ Cancel` / `❌ Confirm Cancel`.
+- Added quote-aware `/add` parser supporting `name=<value>`, `-o`, `--output`, Telegram em/en-dash variants (`—output`, `–output`), ASCII & curly quotes, and mid-token apostrophe safety.
+- Removed `Verify:` from seeding cards and `/status`, switched seeding cards (`info_hash.is_some()`) from `Progress:` to `Size:`, accumulated monotonic `downloaded_bytes` across multi-URL downloads, and persisted `artifact.total_size` in `mark_seeded`.
+- Moved `human_bytes` to `src/error.rs` (re-exported from `src/bot/ui.rs`) and formatted `InsufficientDiskSpace` in human-readable units with `(short by ...)` collision disambiguation. Released as `v0.1.2`.
 
 ---
 
 ## Active / Upcoming Phase
 
-_No phase is currently active — the next phase will be planned here after the `v0.1.2` release._
-   
+### Phase 10 — Interpolated Progress Bar & Live Download Speed (`v0.1.3`) `[NEXT]`
+
+**Goal:** Give downloading job cards immediate visual progress and live transfer speed for both single-file and multi-file bundles without adding pre-flight `HEAD` requests or changing the persisted `state.json` schema.
+
+1. **Extended In-Memory Download Telemetry (`src/domain.rs`):**
+   - Extend `DownloadProgress` with per-file bundle progress fields:
+     - `completed_files: usize` (count of fully completed files in the job)
+     - `total_files: usize` (total URLs in the job; `1` for single-file)
+     - `current_file_bytes: u64` (bytes downloaded so far for the active file)
+     - `current_file_total: Option<u64>` (`Content-Length` / `Content-Range` total of the active file, if known)
+   - Keep `JobRecord` and `state.json` serialization schema completely unchanged (zero migration needed on VPS).
+
+2. **Downloader Per-File Progress Emission (`src/downloader.rs`, `src/downloader/fetch.rs` — keep every file strictly `< 300 LOC`):**
+   - Note: `src/downloader/fetch.rs` is at 292 LOC; keep it `< 300 LOC` (extract a small `src/downloader/progress.rs` helper or pass a compact context struct if needed).
+   - Populate `completed_files`, `total_files`, `current_file_bytes`, and `current_file_total` on every emitted `DownloadProgress` tick.
+   - Single-URL jobs (`total_files == 1`): emit `completed_files: 0` while streaming, `total_bytes: file_total`, and emit a final boundary tick (`completed_files: 1`, `current_file_bytes: final_size`, `current_file_total: Some(final_size)`, `speed_bps: 0`) upon completion.
+   - Multi-URL jobs (`total_files > 1`): keep cumulative `downloaded_bytes = completed_bytes.saturating_add(file_downloaded)` and `total_bytes: None` during streaming, and emit a clean file-boundary tick immediately after each file finishes (including `416` already-complete files) with `completed_files = index + 1`, `current_file_bytes = 0`, `current_file_total = None` so Refresh reflects completed files immediately even while connecting to the next URL.
+
+3. **Transient Live Progress Tracking in `JobManager` (`src/manager.rs`, `src/manager/transitions.rs`, `src/manager/controls.rs`, `src/manager/pipeline.rs`):**
+   - Store transient `live_progress: HashMap<JobId, DownloadProgress>` inside `JobTable` (never persisted to `state.json`), mirroring how live `TorrentStatus` is handled for seeding jobs:
+     - Update on every `DownloadProgress` tick during `Downloading` (still without hammering `StateStore::save()`).
+     - On `pause()` / cancelled-to-`Paused`: preserve the last `DownloadProgress` entry in memory with `speed_bps = 0` so paused cards still show where multi-file progress stopped without displaying a stale download speed.
+     - Remove the entry on `Hashing`, `Seeding`, `Failed`, `delete()`, and `cancel_pre_seeding()` so no stale telemetry leaks.
+   - Expose `JobManager::get_progress(&self, job_id: JobId) -> Option<DownloadProgress>` and include `pub progress: HashMap<JobId, DownloadProgress>` on `StatusSnapshot`.
+
+4. **Unicode Block Progress Bar & Live Speed UI (`src/bot/ui.rs`, `src/bot/ui/lines.rs`, `src/bot/mod.rs` — keep every file strictly `< 300 LOC`):**
+   - Add pure helpers:
+     - `pub fn progress_bar(fraction: f64, width: usize) -> String` using 10-cell (`BAR_WIDTH = 10`) Unicode blocks `▰` (filled) and `▱` (empty). Clamp `NaN`/negative to `0.0` and `>= 1.0` to `1.0`. Never show all `width` cells filled for `fraction < 1.0` (cap filled count at `width.saturating_sub(1)` when `fraction < 1.0`).
+     - Interpolated progress fraction helper:
+       - Single-file (`urls.len() <= 1`): true byte fraction `downloaded / total` when `total > 0` (`None` if unknown chunked total).
+       - Multi-file (`urls.len() > 1`): when live progress has `total_files > 0`, compute `1.0` if `completed_files >= total_files`, else `((completed_files as f64 + current_file_frac) / total_files as f64).clamp(0.0, 1.0)` where `current_file_frac` is `(current_file_bytes / current_file_total).clamp(0.0, 1.0)` (or `0.0` if active file total is unknown).
+     - Display percentage helper: `100` when `fraction >= 1.0`, else `((fraction * 100.0).round() as u8).min(99)` (never prints `100%` prematurely at `99.6%`).
+   - Update `job_card` (taking `progress: Option<&DownloadProgress>` alongside `torrent: Option<&TorrentStatus>`):
+     - Seeding / paused-with-`info_hash`: unchanged (`Size:`, `Peers · Up · Speed · Ratio`).
+     - Single-file pre-seeding with known `total > 0`:
+       `▰▰▰▱▱▱▱▱▱▱ 30% · 3.0 GB / 10.0 GB` (+ ` · 84.2 MB/s` when `phase == Downloading` and `speed_bps > 0`).
+     - Single-file pre-seeding with unknown total (`downloaded_bytes > 0`):
+       `Progress: 4.5 GB` (+ ` · 84.2 MB/s` when `phase == Downloading` and `speed_bps > 0`).
+     - Multi-file pre-seeding with live progress:
+       - Active file indicator on `Phase:` line:
+         - When `phase == Downloading`: `Phase: <code>downloading</code> · File 2/5 (60%)` (omit `(pct%)` if active file total is unknown).
+         - When `phase == Paused`: `Phase: <code>paused</code> · 2/5 files` (when `completed_files > 0`).
+       - Progress line: `▰▰▰▱▱▱▱▱▱▱ 32% · 4.5 GB` (+ ` · 78.5 MB/s` when `phase == Downloading` and `speed_bps > 0`).
+     - Multi-file pre-seeding without live progress (e.g., after daemon restart while `Paused`): fall back cleanly to `Progress: 4.5 GB` when `downloaded_bytes > 0`.
+   - Update compact `/status` lines (`status_job_line` in `src/bot/ui/lines.rs`):
+     - Keep single-line compactness (no block bar in `/status`):
+       - Single-file with total: ` — 30% (3.0 GB / 10.0 GB · 84.2 MB/s)` (omit speed if 0 or not `Downloading`).
+       - Multi-file with live progress: ` — 32% (4.5 GB · file 2/5 · 78.5 MB/s)` (omit speed if 0 or not `Downloading`).
+       - Seeding lines: unchanged.
+
+5. **Release Bump & Docs:**
+   - Bump `Cargo.toml` `package.version` from `"0.1.2"` to `"0.1.3"` and update `Cargo.lock` (zero dependency changes).
+   - Briefly update `README.md` if needed to document the downloading progress bar and live download speed.
+
+6. **Acceptance & Tests:**
+   - `tests/bot_ui.rs`: `progress_bar` edge cases (`0.0`, `0.3`, `0.5`, `0.996` -> 9 filled / `99%`, `1.0` -> 10 filled / `100%`, `NaN`, negative, `> 1.0`, `width == 0`), single-file bar + speed, chunked unknown-total fallback, multi-file interpolated bar + active file `(pct%)` + speed, paused multi-file zeroed-speed rendering, `/status` compact single/multi-file rendering, and unchanged seeding cards.
+   - `tests/downloader.rs`: verify per-file telemetry (`completed_files`, `total_files`, `current_file_bytes`, `current_file_total`) and file-boundary ticks across both single-URL and multi-URL downloads (including `416` already-complete files).
+   - `tests/manager.rs` & `tests/bot.rs`: verify `live_progress` tracking during `Downloading`, speed zeroing on `Paused`, cleanup on `Hashing`/`Seeding`/`Failed`/`delete`, and live progress wired into `Refresh` cards and `/status`.
+   - Gates: `just check` green (`>= 85%` line coverage), `cargo build --release --locked` + `--config` guard, `cargo nextest run --test transmission --run-ignored ignored-only` with zero orphan daemons, `cargo tree` free of `openssl-sys`/`native-tls`, and all `src/` files strictly `< 300 LOC`.
