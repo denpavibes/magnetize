@@ -220,9 +220,29 @@ impl JobManager {
 
     /// Folds downloader progress into the in-memory record (no persist; the
     /// next phase transition writes state) and mirrors the tick into the
-    /// live-telemetry table the bot UI renders bars and speeds from.
-    pub(crate) async fn apply_progress(&self, job_id: JobId, progress: &DownloadProgress) {
+    /// live-telemetry table the bot UI renders bars and speeds from — but
+    /// only while the tick's worker run is still the active, non-cancelled
+    /// generation and the job is `Downloading`, so a late tick from a
+    /// paused, cancelled, or superseded worker can never revive a stale
+    /// speed or byte counter.
+    pub(crate) async fn apply_progress(
+        &self,
+        job_id: JobId,
+        generation: u64,
+        progress: &DownloadProgress,
+    ) {
         let mut table = self.table.write().await;
+        let active = table
+            .runs
+            .get(&job_id)
+            .is_some_and(|run| run.generation == generation && !run.token.is_cancelled());
+        let downloading = table
+            .jobs
+            .get(&job_id)
+            .is_some_and(|job| job.phase == JobPhase::Downloading);
+        if !active || !downloading {
+            return;
+        }
         if let Some(job) = table.jobs.get_mut(&job_id) {
             job.downloaded_bytes = progress.downloaded_bytes;
             if progress.total_bytes.is_some() {

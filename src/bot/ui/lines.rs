@@ -80,62 +80,83 @@ fn downloading_speed(job: &JobRecord, progress: Option<&DownloadProgress>) -> Op
     }
 }
 
-/// The `Progress:` segment for a job whose `.torrent` has not been added to
-/// Transmission yet, rendered from live download telemetry when present,
-/// else from the persisted byte counters.
-pub(super) fn pre_seeding_segment(
+/// The formatted `/s` speed segment for a job that is actively downloading
+/// with a positive reported rate — absent for paused and other non-download
+/// phases, so a paused card never shows a stale rate readout.
+fn speed_segment(job: &JobRecord, progress: Option<&DownloadProgress>) -> Option<String> {
+    downloading_speed(job, progress).map(|speed| format!("{}/s", human_bytes(speed)))
+}
+
+/// The Unicode block bar and the percentage share a single space (never a
+/// ` · ` separator); the byte counts and live speed follow as ` · ` segments.
+fn bar_line(fraction: f64, bytes: Option<String>, speed: Option<String>) -> String {
+    let mut segments = vec![format!(
+        "{} {}%",
+        progress_bar(fraction, BAR_WIDTH),
+        percentage(fraction)
+    )];
+    segments.extend(bytes);
+    segments.extend(speed);
+    segments.join(" · ")
+}
+
+/// The no-bar fallback `Progress:` line: the plain byte count, plus the
+/// live speed when the job is downloading with a positive rate.
+fn byte_line(bytes: u64, speed: Option<String>) -> String {
+    match speed {
+        Some(speed) => format!("Progress: {} · {speed}", human_bytes(bytes)),
+        None => format!("Progress: {}", human_bytes(bytes)),
+    }
+}
+
+/// The complete pre-seeding card line: the Unicode block bar and the
+/// percentage when a fraction is known (a single-file total, or the
+/// multi-file bundle interpolation), the byte counts, and the live speed —
+/// e.g. `▰▰▰▱▱▱▱▱▱▱ 30% · 3.0 GB / 10.0 GB · 84.0 MB/s`. Without live
+/// telemetry a single-file job with a known total still renders the bar
+/// from the persisted counters; a chunked transfer degrades to the plain
+/// `Progress: <bytes>` line; a queued `0 B` job renders nothing at all.
+pub(super) fn pre_seeding_line(
     job: &JobRecord,
     progress: Option<&DownloadProgress>,
 ) -> Option<String> {
     if let Some(progress) = progress {
-        let segment = telemetry_segment(progress);
-        if !segment.is_empty() {
-            return Some(segment);
+        let speed = speed_segment(job, Some(progress));
+        if progress.total_files > 1 {
+            return bundle_fraction(progress).map(|fraction| {
+                bar_line(
+                    fraction,
+                    Some(human_bytes(progress.downloaded_bytes)),
+                    speed,
+                )
+            });
         }
-    }
-    if let Some(total) = job.total_bytes.filter(|total| *total > 0) {
-        return Some(progress_segment(job.downloaded_bytes, total));
-    }
-    if job.downloaded_bytes > 0 {
-        // A bundle/chunked transfer without a known total yet.
-        return Some(human_bytes(job.downloaded_bytes));
-    }
-    None
-}
-
-/// The telemetry `Progress:` segment: a Unicode block bar and the percentage
-/// (the bar interpolated across bundle members for multi-file jobs), the
-/// byte counts, and the live speed — e.g.
-/// `▰▰▰▱▱▱▱▱▱▱ 30% · 3.0 GB / 10.0 GB · 84.2 MB/s`. An unknown total
-/// degrades to the plain downloaded bytes.
-fn telemetry_segment(progress: &DownloadProgress) -> String {
-    let mut segments: Vec<String> = Vec::new();
-    if progress.total_files > 1 {
-        if let Some(fraction) = bundle_fraction(progress) {
-            segments.push(progress_bar(fraction, BAR_WIDTH));
-            segments.push(format!("{}%", percentage(fraction)));
-            if progress.downloaded_bytes > 0 {
-                segments.push(human_bytes(progress.downloaded_bytes));
-            }
-        }
-    } else if let Some(fraction) = file_fraction(progress) {
-        segments.push(progress_bar(fraction, BAR_WIDTH));
-        segments.push(format!("{}%", percentage(fraction)));
-        if let Some(total) = progress.total_bytes {
-            segments.push(format!(
+        if let Some(fraction) = file_fraction(progress) {
+            let bytes = format!(
                 "{} / {}",
                 human_bytes(progress.downloaded_bytes),
+                human_bytes(progress.total_bytes.unwrap_or_default())
+            );
+            return Some(bar_line(fraction, Some(bytes), speed));
+        }
+        // A chunked transfer without a known total: bytes and speed, no bar.
+        return (progress.downloaded_bytes > 0)
+            .then(|| byte_line(progress.downloaded_bytes, speed));
+    }
+    // No live telemetry: a single-file job with a known total still renders
+    // the bar from the persisted byte counters; otherwise the bytes alone.
+    if let Some(total) = job.total_bytes.filter(|total| *total > 0) {
+        if job.urls.len() <= 1 {
+            let fraction = (job.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0);
+            let bytes = format!(
+                "{} / {}",
+                human_bytes(job.downloaded_bytes),
                 human_bytes(total)
-            ));
+            );
+            return Some(bar_line(fraction, Some(bytes), None));
         }
     }
-    if segments.is_empty() && progress.downloaded_bytes > 0 {
-        segments.push(human_bytes(progress.downloaded_bytes));
-    }
-    if progress.speed_bps > 0 {
-        segments.push(format!("{}/s", human_bytes(progress.speed_bps)));
-    }
-    segments.join(" · ")
+    (job.downloaded_bytes > 0).then(|| byte_line(job.downloaded_bytes, None))
 }
 
 /// The `Size: <human>` segment for jobs whose torrent already exists.
@@ -193,8 +214,9 @@ pub(super) fn status_job_line(
 /// - Single-file with a total: `30% (3.0 GB / 10.0 GB · 84.2 MB/s)`.
 /// - Multi-file: `32% (4.5 GB · file 2/5 · 78.5 MB/s)`.
 /// - Unknown totals fall back to the plain byte count; the speed renders
-///   only while downloading with a positive rate. Without telemetry the
-///   persisted byte counters stand in.
+///   only while downloading with a positive rate. Without telemetry a
+///   single-file job with a known total renders the same percent format
+///   from the persisted counters (`50% (512 B / 1.0 KB)`).
 fn status_progress_segment(job: &JobRecord, progress: Option<&DownloadProgress>) -> Option<String> {
     if let Some(progress) = progress {
         let speed = downloading_speed(job, Some(progress));
@@ -241,6 +263,17 @@ fn status_progress_segment(job: &JobRecord, progress: Option<&DownloadProgress>)
         }
     }
     if let Some(total) = job.total_bytes.filter(|total| *total > 0) {
+        if job.urls.len() <= 1 {
+            // Single-file post-restart: the same compact percent format the
+            // live-telemetry line renders.
+            let fraction = (job.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0);
+            return Some(format!(
+                "{}% ({} / {})",
+                percentage(fraction),
+                human_bytes(job.downloaded_bytes),
+                human_bytes(total)
+            ));
+        }
         return Some(progress_segment(job.downloaded_bytes, total));
     }
     if job.downloaded_bytes > 0 {

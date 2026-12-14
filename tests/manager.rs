@@ -634,6 +634,15 @@ async fn wait_progress(manager: &JobManager, job_id: JobId) -> DownloadProgress 
 }
 
 fn telemetry_harness(fail: bool) -> (Harness, mpsc::Receiver<()>, Arc<Notify>) {
+    telemetry_harness_with(fail, Arc::new(ScriptedBuilder::ok()))
+}
+
+/// As [`telemetry_harness`], but with an explicit builder fake (e.g. a
+/// gated builder that parks mid-`build`) instead of the scripted one.
+fn telemetry_harness_with(
+    fail: bool,
+    builder: Arc<dyn TorrentBuilder>,
+) -> (Harness, mpsc::Receiver<()>, Arc<Notify>) {
     let (entered_tx, entered_rx) = mpsc::channel(1);
     let release = Arc::new(Notify::new());
     let gate = Arc::new(TelemetryGate {
@@ -641,7 +650,7 @@ fn telemetry_harness(fail: bool) -> (Harness, mpsc::Receiver<()>, Arc<Notify>) {
         release: Arc::clone(&release),
         fail,
     });
-    let h = Harness::build_with_parts(gate, Arc::new(ScriptedBuilder::ok()), 2);
+    let h = Harness::build_with_parts(gate, builder, 2);
     (h, entered_rx, release)
 }
 
@@ -732,6 +741,163 @@ async fn delete_clears_the_live_telemetry() {
     // The parked worker unwinds without resurrecting anything.
     release.notify_one();
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.manager.get_progress(job.id).await.is_none());
+    assert!(h.manager.get_job(job.id).await.is_none());
+}
+
+/// A fixed telemetry tick at the given speed — the stale-worker fixture's
+/// only payload.
+fn tick(speed: u64) -> DownloadProgress {
+    DownloadProgress {
+        downloaded_bytes: 32,
+        total_bytes: Some(64),
+        speed_bps: speed,
+        completed_files: 0,
+        total_files: 1,
+        current_file_bytes: 32,
+        current_file_total: Some(64),
+    }
+}
+
+/// Emits one live tick, parks until released, then emits a second tick —
+/// landing *after* the test paused the job — before unwinding on the
+/// already-cancelled token: the stale-worker scenario the `apply_progress`
+/// generation guard defends against.
+struct LateTickGate {
+    entered: mpsc::Sender<()>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Downloader for LateTickGate {
+    async fn download_job(
+        &self,
+        _urls: &[String],
+        _staging_dir: &Path,
+        _downloads_dir: &Path,
+        _output_name: Option<&str>,
+        cancel: CancellationToken,
+        progress_tx: mpsc::Sender<DownloadProgress>,
+    ) -> Result<PathBuf> {
+        progress_tx.send(tick(1024)).await.ok();
+        let _ = self.entered.send(()).await;
+        self.release.notified().await;
+        // The late tick: the run's token is already cancelled by now.
+        progress_tx.send(tick(4096)).await.ok();
+        cancel.cancelled().await;
+        Err(MagnetizeError::Cancelled)
+    }
+
+    async fn cleanup_staging(
+        &self,
+        _urls: &[String],
+        _staging_dir: &Path,
+        _output_name: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn available_space(&self, _path: &Path) -> Result<DiskSpace> {
+        Ok(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_late_tick_after_a_pause_cannot_revive_the_speed() {
+    let (entered_tx, mut entered_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let dl = Arc::new(LateTickGate {
+        entered: entered_tx,
+        release: Arc::clone(&release),
+    });
+    let h = Harness::build_with_parts(dl, Arc::new(ScriptedBuilder::ok()), 2);
+    let job = h.manager.enqueue(vec![url("late")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+    let progress = wait_progress(&h.manager, job.id).await;
+    assert_eq!(progress.speed_bps, 1024);
+
+    // Pause: the run's token cancels and the speed is pinned to zero.
+    h.manager.pause(job.id).await.unwrap();
+    let paused = h
+        .manager
+        .get_progress(job.id)
+        .await
+        .expect("telemetry survives the pause");
+    assert_eq!(paused.speed_bps, 0);
+
+    // Release: the downloader emits its late tick from the cancelled run,
+    // then unwinds — the stale tick must not revive the speed or bytes.
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let paused = h
+        .manager
+        .get_progress(job.id)
+        .await
+        .expect("telemetry still there");
+    assert_eq!(paused.speed_bps, 0, "a stale tick revived the speed");
+    assert_eq!(paused.downloaded_bytes, 32);
+    assert_eq!(
+        h.manager.get_job(job.id).await.expect("job").phase,
+        JobPhase::Paused
+    );
+}
+
+#[tokio::test]
+async fn entering_hashing_clears_the_live_telemetry() {
+    let (entered_tx, mut builder_rx) = mpsc::channel(1);
+    let (built_tx, mut built_rx) = mpsc::channel(1);
+    let builder_release = Arc::new(Notify::new());
+    let builder = Arc::new(GatedBuilder {
+        entered: entered_tx,
+        built: built_tx,
+        release: builder_release.clone(),
+        fail: None,
+    });
+    let (h, mut entered_rx, release) = telemetry_harness_with(false, builder);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+    wait_progress(&h.manager, job.id).await;
+
+    // The download completes and the pipeline enters `Hashing`: the live
+    // telemetry entry is removed with the transition.
+    release.notify_one();
+    wait_phase(&h.manager, job.id, JobPhase::Hashing).await;
+    builder_rx.recv().await.expect("builder parked in build");
+    assert!(h.manager.get_progress(job.id).await.is_none());
+    assert!(h.manager.status_snapshot().await.progress.is_empty());
+
+    // Let the builder finish so the test tears down a settled pipeline.
+    builder_release.notify_one();
+    built_rx.recv().await.expect("builder wrote the .torrent");
+    wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+}
+
+#[tokio::test]
+async fn cancel_pre_seeding_clears_the_live_telemetry() {
+    let (h, mut entered_rx, release) = telemetry_harness(false);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+    wait_progress(&h.manager, job.id).await;
+
+    // The atomic cancel removes the record — and its live telemetry.
+    let cancelled = h
+        .manager
+        .cancel_pre_seeding(job.id)
+        .await
+        .expect("cancel ok")
+        .expect("job was still pre-seeding");
+    assert_eq!(cancelled.phase, JobPhase::Downloading);
+    assert!(h.manager.get_progress(job.id).await.is_none());
+
+    // The unwinding worker must not resurrect the telemetry.
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(h.manager.get_progress(job.id).await.is_none());
     assert!(h.manager.get_job(job.id).await.is_none());
 }

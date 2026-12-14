@@ -141,13 +141,15 @@ fn job_card_renders_progress_error_and_torrent_lines() {
     let card = job_card(&plain, None, None);
     assert!(card.contains("📦 <b>model.gguf</b>"));
     assert!(card.contains("Phase: <code>downloading</code>"));
-    assert!(card.contains("Progress: 512 B / 1.0 KB (50%)"));
+    // A single-file job with a known total renders the bar line from the
+    // persisted counters even without live telemetry.
+    assert!(card.contains("▰▰▰▰▰▱▱▱▱▱ 50% · 512 B / 1.0 KB"));
     assert!(!card.contains("Peers:"));
 
     let mut failing = job(JobPhase::Failed);
     failing.error = Some("disk & <full>".to_owned());
     let card = job_card(&failing, Some(&torrent("ab", 3)), None);
-    assert!(card.contains("Progress: 512 B / 1.0 KB (50%)"));
+    assert!(card.contains("▰▰▰▰▰▱▱▱▱▱ 50% · 512 B / 1.0 KB"));
     assert!(card.contains("Peers: 3 · Up: 2.0 KB · Speed: 0 B/s · Ratio: 2.00"));
     assert!(card.contains("⚠️ disk &amp; &lt;full&gt;"));
     // The seeding-only `Verify:` stat is gone from the card.
@@ -264,7 +266,7 @@ fn job_card_renders_single_file_bar_speed_and_bytes() {
     // A single-file job has no per-file counter to interpolate.
     assert!(!card.contains("File "));
     assert!(
-        card.contains("Progress: ▰▰▰▱▱▱▱▱▱▱ · 30% · 3.0 GB / 10.0 GB · 84.0 MB/s"),
+        card.contains("▰▰▰▱▱▱▱▱▱▱ 30% · 3.0 GB / 10.0 GB · 84.0 MB/s"),
         "card should carry bar, bytes and live speed, got: {card}"
     );
 }
@@ -288,7 +290,7 @@ fn job_card_interpolates_multi_file_telemetry() {
         "phase line should carry the per-file indicator, got: {card}"
     );
     assert!(
-        card.contains("Progress: ▰▰▰▱▱▱▱▱▱▱ · 32% · 4.5 GB · 78.0 MB/s"),
+        card.contains("▰▰▰▱▱▱▱▱▱▱ 32% · 4.5 GB · 78.0 MB/s"),
         "card should interpolate the bundle fraction, got: {card}"
     );
 }
@@ -303,7 +305,7 @@ fn paused_multi_file_card_keeps_position_without_speed() {
         "paused card should carry the file counter, got: {card}"
     );
     assert!(
-        card.contains("Progress: ▰▰▰▰▱▱▱▱▱▱ · 40% · 2.0 GB"),
+        card.contains("▰▰▰▰▱▱▱▱▱▱ 40% · 2.0 GB"),
         "paused card should keep the bar and bytes, got: {card}"
     );
     assert!(
@@ -320,6 +322,93 @@ fn chunked_telemetry_without_a_total_degrades_to_bytes_and_speed() {
     assert!(
         card.contains("Progress: 2.0 KB · 1.0 KB/s"),
         "unknown totals drop the fractions but keep the speed, got: {card}"
+    );
+}
+
+#[test]
+fn paused_telemetry_never_shows_a_speed_readout() {
+    // A stale positive rate on a Paused job is suppressed on both the card
+    // and the `/status` line.
+    let paused = job(JobPhase::Paused);
+    let live = progress(
+        3 * GIB,
+        Some(10 * GIB),
+        84 * MIB,
+        0,
+        1,
+        3 * GIB,
+        Some(10 * GIB),
+    );
+    let card = job_card(&paused, None, Some(&live));
+    assert!(
+        card.contains("▰▰▰▱▱▱▱▱▱▱ 30% · 3.0 GB / 10.0 GB"),
+        "paused card should keep the bar and bytes, got: {card}"
+    );
+    assert!(
+        !card.contains("/s"),
+        "paused card has no live speed, got: {card}"
+    );
+
+    let id = paused.id;
+    let mut snap = snapshot(vec![paused]);
+    snap.progress.insert(id, live);
+    let text = status_text(&snap);
+    assert!(
+        text.contains("— 30% (3.0 GB / 10.0 GB)"),
+        "paused status line should drop the speed, got: {text}"
+    );
+    assert!(
+        !text.contains("/s"),
+        "paused status line has no speed, got: {text}"
+    );
+}
+
+#[test]
+fn paused_single_file_card_renders_the_bar_from_persisted_counters() {
+    // No live telemetry (e.g. post-restart): the single-file bar still
+    // renders from the persisted counters, without any speed segment.
+    let card = job_card(&job(JobPhase::Paused), None, None);
+    assert!(
+        card.contains("▰▰▰▰▰▱▱▱▱▱ 50% · 512 B / 1.0 KB"),
+        "paused card should render the persisted bar, got: {card}"
+    );
+    assert!(
+        !card.contains("/s"),
+        "no live speed without telemetry, got: {card}"
+    );
+}
+
+#[test]
+fn multi_file_phase_line_copes_with_unknown_active_file_totals() {
+    let downloading = job(JobPhase::Downloading);
+    // A chunked active file: the per-file indicator drops the percent.
+    let chunked = progress(4831838208, None, 78 * MIB, 1, 5, 60, None);
+    let card = job_card(&downloading, None, Some(&chunked));
+    assert!(
+        card.contains("Phase: <code>downloading</code> · File 2/5"),
+        "chunked file total should omit the percent, got: {card}"
+    );
+    assert!(!card.contains("(60%)"), "no per-file percent, got: {card}");
+    // The bar interpolates with the unknown file counting as 0%: (1 + 0)/5.
+    assert!(
+        card.contains("▰▰▱▱▱▱▱▱▱▱ 20% · 4.5 GB · 78.0 MB/s"),
+        "chunked active file counts as 0% of the bundle, got: {card}"
+    );
+
+    // A zero current-file total behaves like the unknown one.
+    let zero = progress(4831838208, None, 78 * MIB, 1, 5, 60, Some(0));
+    let card = job_card(&downloading, None, Some(&zero));
+    assert!(
+        card.contains("Phase: <code>downloading</code> · File 2/5"),
+        "zero file total should omit the percent, got: {card}"
+    );
+
+    // Bytes over-reporting the total clamp the per-file percent to 100%.
+    let over = progress(4831838208, None, 78 * MIB, 1, 5, 200, Some(100));
+    let card = job_card(&downloading, None, Some(&over));
+    assert!(
+        card.contains("Phase: <code>downloading</code> · File 2/5 (100%)"),
+        "over-reported bytes should clamp to 100%, got: {card}"
     );
 }
 

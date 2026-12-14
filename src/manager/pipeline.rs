@@ -71,7 +71,7 @@ async fn execute(manager: JobManager, job_id: JobId, generation: u64, token: Can
         let manager = manager.clone();
         tokio::spawn(async move {
             while let Some(progress) = progress_rx.recv().await {
-                manager.apply_progress(job_id, &progress).await;
+                manager.apply_progress(job_id, generation, &progress).await;
             }
         })
     };

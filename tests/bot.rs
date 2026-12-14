@@ -335,8 +335,42 @@ async fn refresh_renders_the_bar_and_live_speed_while_downloading() {
         panic!("expected Send, got {card:?}");
     };
     assert!(
-        text.contains("Progress: ▰▰▰▰▰▱▱▱▱▱ · 50% · 2.0 KB / 4.0 KB · 2.0 MB/s"),
+        text.contains("▰▰▰▰▰▱▱▱▱▱ 50% · 2.0 KB / 4.0 KB · 2.0 MB/s"),
         "card should carry the telemetry bar and speed, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn status_renders_live_telemetry_end_to_end() {
+    // `ProgressGate` parks the job mid-download after one live tick, so a
+    // `/status` snapshot mid-flight carries the compact telemetry segment.
+    let h = Harness::build(
+        vec![Outcome::ProgressGate {
+            contents: vec![0u8; 4096],
+        }],
+        1,
+    );
+    let bot = core(&h);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    // Wait for the tick to land in the manager's live telemetry table.
+    let mut progress = None;
+    for _ in 0..200 {
+        progress = h.manager.get_progress(job.id).await;
+        if progress.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(progress.is_some(), "live telemetry recorded");
+    let status = bot.on_message(OWNER, "/status").await;
+    let BotResponse::Send { text, .. } = status else {
+        panic!("expected Send, got {status:?}");
+    };
+    assert!(text.contains("model"), "status lists the job, got: {text}");
+    assert!(
+        text.contains("— 50% (2.0 KB / 4.0 KB · 2.0 MB/s)"),
+        "status should carry the compact live telemetry, got: {text}"
     );
 }
 

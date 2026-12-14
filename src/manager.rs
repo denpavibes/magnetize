@@ -211,8 +211,15 @@ impl JobManager {
     /// as text) and a free-disk probe of `downloads_dir` (off the async
     /// runtime, since `statvfs` blocks).
     pub async fn status_snapshot(&self) -> StatusSnapshot {
-        let jobs = self.sorted_jobs().await;
-        let progress = self.table.read().await.live_progress.clone();
+        // One scoped read: the sorted jobs and the live telemetry share a
+        // single consistent snapshot, and the guard drops before the engine
+        // round-trip below.
+        let (jobs, progress) = {
+            let table = self.table.read().await;
+            let mut jobs: Vec<JobRecord> = table.jobs.values().cloned().collect();
+            jobs.sort_by_key(|job| job.created_at);
+            (jobs, table.live_progress.clone())
+        };
         let (torrents, torrents_error) = match self.engine.list_torrents().await {
             Ok(torrents) => (torrents, None),
             Err(err) => (Vec::new(), Some(err.to_string())),

@@ -118,8 +118,8 @@ pub fn job_card(
     ];
     if job.info_hash.is_some() {
         lines.push(lines::size_segment(job, torrent));
-    } else if let Some(segment) = lines::pre_seeding_segment(job, progress) {
-        lines.push(format!("Progress: {segment}"));
+    } else if let Some(line) = lines::pre_seeding_line(job, progress) {
+        lines.push(line);
     }
     if let Some(torrent) = torrent {
         lines.push(format!(
