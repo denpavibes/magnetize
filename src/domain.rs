@@ -37,6 +37,15 @@ pub struct DownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub speed_bps: u64,
+    /// Bundle members fully completed before the file being streamed — the
+    /// 0-based index of the active file while a download is in flight.
+    pub completed_files: usize,
+    /// Total number of URLs in the job (always at least 1).
+    pub total_files: usize,
+    /// Bytes written so far for the file being streamed.
+    pub current_file_bytes: u64,
+    /// Known total of the file being streamed (`None` when chunked/unknown).
+    pub current_file_total: Option<u64>,
 }
 
 impl DownloadProgress {
@@ -147,6 +156,10 @@ mod tests {
             downloaded_bytes: 50,
             total_bytes: Some(100),
             speed_bps: 1024,
+            completed_files: 0,
+            total_files: 1,
+            current_file_bytes: 50,
+            current_file_total: Some(100),
         };
         assert_eq!(half.percent(), Some(50.0));
 
@@ -154,6 +167,10 @@ mod tests {
             downloaded_bytes: 50,
             total_bytes: None,
             speed_bps: 0,
+            completed_files: 1,
+            total_files: 3,
+            current_file_bytes: 50,
+            current_file_total: None,
         };
         assert_eq!(unknown.percent(), None);
 
@@ -161,6 +178,10 @@ mod tests {
             downloaded_bytes: 0,
             total_bytes: Some(0),
             speed_bps: 0,
+            completed_files: 0,
+            total_files: 1,
+            current_file_bytes: 0,
+            current_file_total: Some(0),
         };
         assert_eq!(empty.percent(), Some(100.0));
     }

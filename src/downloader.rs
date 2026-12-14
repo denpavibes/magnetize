@@ -11,6 +11,7 @@
 
 mod fetch;
 mod names;
+mod progress;
 mod staging;
 mod transfer;
 
@@ -110,9 +111,9 @@ impl Downloader for HttpDownloader {
 
         let mut seen = HashMap::new();
         let mut resolved = Vec::with_capacity(parsed.len());
-        // Cumulative bytes of the bundle members already completed, so a
-        // multi-URL job's progress climbs monotonically across files.
-        let mut completed_bytes = 0_u64;
+        // Cumulative bundle telemetry, folded across members so a multi-URL
+        // job's progress climbs monotonically across files.
+        let mut progress_ctx = progress::ProgressContext::new(parsed.len());
         for (index, url) in parsed.iter().enumerate() {
             let fallback = if multi {
                 format!("file_{index}.bin")
@@ -130,11 +131,10 @@ impl Downloader for HttpDownloader {
                 retry_base_delay: self.retry_base_delay,
                 cancel: &cancel,
                 progress_tx: &progress_tx,
-                completed_bytes,
-                multi_file: multi,
+                progress: &progress_ctx,
             };
             let outcome = fetch::download_one(&self.client, params).await?;
-            completed_bytes = completed_bytes.saturating_add(outcome.bytes);
+            progress_ctx.complete_file(outcome.bytes);
             resolved.push(disambiguate(&mut seen, index, outcome.filename));
         }
         staging::finalize(&job_root, downloads_dir, bundle.as_deref(), &resolved).await

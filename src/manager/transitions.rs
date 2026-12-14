@@ -13,11 +13,19 @@ use std::sync::atomic::Ordering;
 use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 
-use super::{JobManager, Run};
+use super::{JobManager, JobTable, Run};
 use crate::{
     domain::{DownloadProgress, JobId, JobPhase, JobRecord, Notification, TorrentArtifact},
     error::MagnetizeError,
 };
+
+/// Zeroes the live download speed of a job that just settled into `Paused`,
+/// so a paused card keeps its position without a stale rate readout.
+fn zero_paused_speed(table: &mut JobTable, job_id: JobId) {
+    if let Some(progress) = table.live_progress.get_mut(&job_id) {
+        progress.speed_bps = 0;
+    }
+}
 
 impl JobManager {
     /// Registers a fresh worker run for `job_id`, cancelling any previous
@@ -82,7 +90,11 @@ impl JobManager {
             job.error = None;
         }
         job.updated_at = Utc::now();
-        Some(job.clone())
+        let record = job.clone();
+        if phase == JobPhase::Paused {
+            zero_paused_speed(&mut table, job_id);
+        }
+        Some(record)
     }
 
     /// Worker forward transition: applies only while this generation is the
@@ -123,7 +135,11 @@ impl JobManager {
         job.phase = phase;
         job.error = None;
         job.updated_at = Utc::now();
-        Some(job.clone())
+        let record = job.clone();
+        if phase == JobPhase::Paused {
+            zero_paused_speed(&mut table, job_id);
+        }
+        Some(record)
     }
 
     /// Marks a job as hashing (generation-guarded), optionally renaming it to
@@ -146,7 +162,10 @@ impl JobManager {
         job.phase = JobPhase::Hashing;
         job.error = None;
         job.updated_at = Utc::now();
-        Some(job.clone())
+        let record = job.clone();
+        // The download is over: live telemetry ends here.
+        table.live_progress.remove(&job_id);
+        Some(record)
     }
 
     /// Marks a job as failed (generation-guarded), keeping the reason.
@@ -165,7 +184,9 @@ impl JobManager {
         job.phase = JobPhase::Failed;
         job.error = Some(reason);
         job.updated_at = Utc::now();
-        Some(job.clone())
+        let record = job.clone();
+        table.live_progress.remove(&job_id);
+        Some(record)
     }
 
     /// Marks a job as seeding with its finished artifact (generation-guarded).
@@ -192,11 +213,14 @@ impl JobManager {
         job.total_bytes = Some(artifact.total_size);
         job.error = None;
         job.updated_at = Utc::now();
-        Some(job.clone())
+        let record = job.clone();
+        table.live_progress.remove(&job_id);
+        Some(record)
     }
 
     /// Folds downloader progress into the in-memory record (no persist; the
-    /// next phase transition writes state).
+    /// next phase transition writes state) and mirrors the tick into the
+    /// live-telemetry table the bot UI renders bars and speeds from.
     pub(crate) async fn apply_progress(&self, job_id: JobId, progress: &DownloadProgress) {
         let mut table = self.table.write().await;
         if let Some(job) = table.jobs.get_mut(&job_id) {
@@ -204,6 +228,7 @@ impl JobManager {
             if progress.total_bytes.is_some() {
                 job.total_bytes = progress.total_bytes;
             }
+            table.live_progress.insert(job_id, *progress);
         }
     }
 

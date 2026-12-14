@@ -64,6 +64,9 @@ pub enum Outcome {
     },
     /// Block until `cancel` fires, then report cancellation.
     CancelGate,
+    /// Emit one live-speed progress tick, then park until `cancel` fires and
+    /// report cancellation — the job stays `Downloading` with live telemetry.
+    ProgressGate { contents: Vec<u8> },
     /// Fail immediately with the given reason.
     Fail(String),
 }
@@ -133,12 +136,32 @@ impl Downloader for ScriptedDownloader {
                             downloaded_bytes: (contents.len() / 2) as u64,
                             total_bytes: Some(contents.len() as u64),
                             speed_bps: 0,
+                            completed_files: 0,
+                            total_files: 1,
+                            current_file_bytes: (contents.len() / 2) as u64,
+                            current_file_total: Some(contents.len() as u64),
                         })
                         .await;
                 }
                 Ok(path)
             }
             Outcome::CancelGate => {
+                cancel.cancelled().await;
+                Err(MagnetizeError::Cancelled)
+            }
+            Outcome::ProgressGate { contents } => {
+                let half = (contents.len() / 2) as u64;
+                let _ = progress_tx
+                    .send(DownloadProgress {
+                        downloaded_bytes: half,
+                        total_bytes: Some(contents.len() as u64),
+                        speed_bps: 2 * 1024 * 1024,
+                        completed_files: 0,
+                        total_files: 1,
+                        current_file_bytes: half,
+                        current_file_total: Some(contents.len() as u64),
+                    })
+                    .await;
                 cancel.cancelled().await;
                 Err(MagnetizeError::Cancelled)
             }

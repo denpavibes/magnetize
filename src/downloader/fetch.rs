@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::names::{content_disposition_filename, sanitize_component, url_basename};
+use super::progress::ProgressContext;
 use super::staging;
 use super::transfer::{
     current_len, header_value, open_partial, parse_content_range, report_progress, retry_or_fail,
@@ -43,10 +44,8 @@ pub(super) struct FetchParams<'a> {
     pub retry_base_delay: Duration,
     pub cancel: &'a CancellationToken,
     pub progress_tx: &'a mpsc::Sender<DownloadProgress>,
-    /// Bytes of the bundle members completed before this URL.
-    pub completed_bytes: u64,
-    /// Multi-URL bundle: progress accumulates across members, no single total.
-    pub multi_file: bool,
+    /// Cumulative bundle telemetry folded across completed members.
+    pub progress: &'a ProgressContext,
 }
 
 /// Fetches (or resumes) one URL into its `.part` file and returns the
@@ -100,14 +99,9 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
             content_length
         } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
             if offset > 0 && range_total == Some(offset) {
-                report_progress(
-                    params.progress_tx,
-                    DownloadProgress {
-                        downloaded_bytes: params.completed_bytes.saturating_add(offset),
-                        total_bytes: progress_total(&params, Some(offset)),
-                        speed_bps: 0,
-                    },
-                );
+                // The `.part` already holds the whole member: emit the file
+                // boundary tick so the finished file is reflected immediately.
+                report_progress(params.progress_tx, params.progress.boundary_tick(offset));
                 return Ok(FetchOutcome {
                     filename: resolve_filename(&headers, &params),
                     bytes: offset,
@@ -232,11 +226,7 @@ async fn stream_body(
         };
         report_progress(
             params.progress_tx,
-            DownloadProgress {
-                downloaded_bytes: params.completed_bytes.saturating_add(written),
-                total_bytes: progress_total(params, total),
-                speed_bps,
-            },
+            params.progress.stream_tick(written, total, speed_bps),
         );
     }
     file.flush()
@@ -245,6 +235,9 @@ async fn stream_body(
     file.sync_all()
         .await
         .map_err(|err| MagnetizeError::io(params.part_path, err))?;
+    // File-boundary tick: the member is complete, so a Refresh landing while
+    // the next URL is still connecting already counts this file.
+    report_progress(params.progress_tx, params.progress.boundary_tick(written));
     Ok(StreamOutcome::Done(FetchOutcome {
         filename,
         bytes: written,
@@ -268,12 +261,6 @@ fn resolve_filename(headers: &HeaderMap, params: &FetchParams<'_>) -> String {
         return name;
     }
     params.fallback_name.to_owned()
-}
-
-/// The reported total for one member: `None` while streaming a multi-URL
-/// bundle (members have no single-file total), else the member's total.
-fn progress_total(params: &FetchParams<'_>, total: Option<u64>) -> Option<u64> {
-    if params.multi_file { None } else { total }
 }
 
 /// Offloads the blocking `statvfs` disk probe from the Tokio worker threads

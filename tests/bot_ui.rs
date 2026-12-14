@@ -3,13 +3,16 @@
 //! status summaries, and notification text — all driven through the public
 //! module API with no network involved.
 
+use std::collections::HashMap;
+
 use chrono::Utc;
 use magnetize::{
     bot::ui::{
-        MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, cancel_done_text, cancel_prompt_text, escape_html,
-        human_bytes, job_card, queued_text, started_text, status_text, truncate, truncate_escaped,
+        BAR_WIDTH, MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, cancel_done_text, cancel_prompt_text,
+        escape_html, human_bytes, job_card, percentage, progress_bar, queued_text, started_text,
+        status_text, truncate, truncate_escaped,
     },
-    domain::{DiskSpace, JobPhase, JobRecord, TorrentStatus, TransmissionState},
+    domain::{DiskSpace, DownloadProgress, JobPhase, JobRecord, TorrentStatus, TransmissionState},
     manager::StatusSnapshot,
 };
 use uuid::Uuid;
@@ -56,6 +59,31 @@ fn snapshot(jobs: Vec<JobRecord>) -> StatusSnapshot {
             available_bytes: 10 * 1024,
             total_bytes: 100 * 1024,
         }),
+        progress: HashMap::new(),
+    }
+}
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+
+fn progress(
+    downloaded: u64,
+    total: Option<u64>,
+    speed: u64,
+    completed_files: usize,
+    total_files: usize,
+    current: u64,
+    current_total: Option<u64>,
+) -> DownloadProgress {
+    DownloadProgress {
+        downloaded_bytes: downloaded,
+        total_bytes: total,
+        speed_bps: speed,
+        completed_files,
+        total_files,
+        current_file_bytes: current,
+        current_file_total: current_total,
     }
 }
 
@@ -110,7 +138,7 @@ fn human_bytes_scales_with_binary_steps() {
 #[test]
 fn job_card_renders_progress_error_and_torrent_lines() {
     let plain = job(JobPhase::Downloading);
-    let card = job_card(&plain, None);
+    let card = job_card(&plain, None, None);
     assert!(card.contains("📦 <b>model.gguf</b>"));
     assert!(card.contains("Phase: <code>downloading</code>"));
     assert!(card.contains("Progress: 512 B / 1.0 KB (50%)"));
@@ -118,7 +146,7 @@ fn job_card_renders_progress_error_and_torrent_lines() {
 
     let mut failing = job(JobPhase::Failed);
     failing.error = Some("disk & <full>".to_owned());
-    let card = job_card(&failing, Some(&torrent("ab", 3)));
+    let card = job_card(&failing, Some(&torrent("ab", 3)), None);
     assert!(card.contains("Progress: 512 B / 1.0 KB (50%)"));
     assert!(card.contains("Peers: 3 · Up: 2.0 KB · Speed: 0 B/s · Ratio: 2.00"));
     assert!(card.contains("⚠️ disk &amp; &lt;full&gt;"));
@@ -132,7 +160,7 @@ fn job_card_renders_seeding_speed_and_ratio() {
     live.rate_upload = 1536 * 1024; // 1.5 MiB/s
     let mut seeded = job(JobPhase::Seeding);
     seeded.info_hash = Some("ab".to_owned());
-    let card = job_card(&seeded, Some(&live));
+    let card = job_card(&seeded, Some(&live), None);
     // A live torrent swaps `Progress:` for the payload `Size:`.
     assert!(card.contains("Size: 1.0 KB"));
     assert!(!card.contains("Progress:"));
@@ -141,7 +169,7 @@ fn job_card_renders_seeding_speed_and_ratio() {
     // Sub-KiB rates stay in plain bytes.
     let mut slow = torrent("ab", 1);
     slow.rate_upload = 512;
-    assert!(job_card(&seeded, Some(&slow)).contains("Speed: 512 B/s"));
+    assert!(job_card(&seeded, Some(&slow), None).contains("Speed: 512 B/s"));
 }
 
 #[test]
@@ -149,7 +177,7 @@ fn job_card_ratio_is_zero_when_the_torrent_size_is_unknown() {
     let mut zero = torrent("ab", 0);
     zero.total_size = 0;
     zero.uploaded_ever = 100;
-    let card = job_card(&job(JobPhase::Seeding), Some(&zero));
+    let card = job_card(&job(JobPhase::Seeding), Some(&zero), None);
     assert!(card.contains("Ratio: 0.00"));
 }
 
@@ -159,20 +187,20 @@ fn job_card_size_prefers_live_total_then_job_records() {
     seeded.info_hash = Some("ab".to_owned());
     seeded.total_bytes = Some(2048);
     // The live Transmission total wins over the job record.
-    let card = job_card(&seeded, Some(&torrent("ab", 0)));
+    let card = job_card(&seeded, Some(&torrent("ab", 0)), None);
     assert!(card.contains("Size: 1.0 KB"));
     // An unknown live total falls back to the job's recorded total.
     let mut zero = torrent("ab", 0);
     zero.total_size = 0;
-    assert!(job_card(&seeded, Some(&zero)).contains("Size: 2.0 KB"));
+    assert!(job_card(&seeded, Some(&zero), None).contains("Size: 2.0 KB"));
     // No torrent at all: still the recorded total, never a `Progress:` line.
-    let card = job_card(&seeded, None);
+    let card = job_card(&seeded, None, None);
     assert!(card.contains("Size: 2.0 KB"));
     assert!(!card.contains("Progress:"));
     // With no recorded total either, the downloaded bytes are shown.
     seeded.total_bytes = None;
     seeded.downloaded_bytes = 700;
-    assert!(job_card(&seeded, None).contains("Size: 700 B"));
+    assert!(job_card(&seeded, None, None).contains("Size: 700 B"));
 }
 
 #[test]
@@ -182,7 +210,7 @@ fn unknown_total_pre_seeding_renders_downloaded_bytes_only() {
     let mut partial = job(JobPhase::Downloading);
     partial.total_bytes = None;
     partial.downloaded_bytes = 2048;
-    let card = job_card(&partial, None);
+    let card = job_card(&partial, None, None);
     assert!(card.contains("Progress: 2.0 KB"));
     assert!(!card.contains("Size:"));
     assert!(!card.contains("Verify"));
@@ -194,10 +222,144 @@ fn unknown_total_pre_seeding_renders_downloaded_bytes_only() {
     let mut fresh = job(JobPhase::Queued);
     fresh.total_bytes = None;
     fresh.downloaded_bytes = 0;
-    assert!(!job_card(&fresh, None).contains("Progress:"));
+    assert!(!job_card(&fresh, None, None).contains("Progress:"));
     let fresh_text = status_text(&snapshot(vec![fresh]));
     assert!(!fresh_text.contains("Progress:"));
     assert!(fresh_text.ends_with("<code>queued</code>\n"));
+}
+
+#[test]
+fn progress_bar_edges_match_the_rendering_rules() {
+    assert_eq!(progress_bar(0.0, BAR_WIDTH), "▱".repeat(BAR_WIDTH));
+    assert_eq!(progress_bar(0.3, BAR_WIDTH), "▰▰▰▱▱▱▱▱▱▱");
+    assert_eq!(progress_bar(0.5, BAR_WIDTH), "▰▰▰▰▰▱▱▱▱▱");
+    assert_eq!(progress_bar(1.0, BAR_WIDTH), "▰".repeat(BAR_WIDTH));
+    // 0.996 rounds to 10 cells, but a 100% bar at <100% would lie — cap at
+    // width-1 so only a genuinely finished job fills the bar completely.
+    assert_eq!(progress_bar(0.996, BAR_WIDTH), "▰".repeat(9) + "▱");
+    assert_eq!(percentage(0.996), 99);
+    // Degenerate fractions clamp instead of panicking.
+    assert_eq!(progress_bar(f64::NAN, BAR_WIDTH), "▱".repeat(BAR_WIDTH));
+    assert_eq!(progress_bar(-0.5, BAR_WIDTH), "▱".repeat(BAR_WIDTH));
+    assert_eq!(progress_bar(1.5, BAR_WIDTH), "▰".repeat(BAR_WIDTH));
+    assert_eq!(progress_bar(0.5, 0), "");
+    assert_eq!(percentage(1.0), 100);
+    assert_eq!(percentage(f64::NAN), 0);
+}
+
+#[test]
+fn job_card_renders_single_file_bar_speed_and_bytes() {
+    let downloading = job(JobPhase::Downloading);
+    let live = progress(
+        3 * GIB,
+        Some(10 * GIB),
+        84 * MIB,
+        0,
+        1,
+        3 * GIB,
+        Some(10 * GIB),
+    );
+    let card = job_card(&downloading, None, Some(&live));
+    assert!(card.contains("Phase: <code>downloading</code>"));
+    // A single-file job has no per-file counter to interpolate.
+    assert!(!card.contains("File "));
+    assert!(
+        card.contains("Progress: ▰▰▰▱▱▱▱▱▱▱ · 30% · 3.0 GB / 10.0 GB · 84.0 MB/s"),
+        "card should carry bar, bytes and live speed, got: {card}"
+    );
+}
+
+#[test]
+fn job_card_interpolates_multi_file_telemetry() {
+    // Member 2/5 at 60% of 5 members ≈ 32% of the bundle.
+    let downloading = job(JobPhase::Downloading);
+    let live = progress(
+        4831838208, // 4.5 GiB
+        None,
+        78 * MIB,
+        1,
+        5,
+        60,
+        Some(100),
+    );
+    let card = job_card(&downloading, None, Some(&live));
+    assert!(
+        card.contains("Phase: <code>downloading</code> · File 2/5 (60%)"),
+        "phase line should carry the per-file indicator, got: {card}"
+    );
+    assert!(
+        card.contains("Progress: ▰▰▰▱▱▱▱▱▱▱ · 32% · 4.5 GB · 78.0 MB/s"),
+        "card should interpolate the bundle fraction, got: {card}"
+    );
+}
+
+#[test]
+fn paused_multi_file_card_keeps_position_without_speed() {
+    let paused = job(JobPhase::Paused);
+    let live = progress(2 * GIB, None, 0, 2, 5, 0, None);
+    let card = job_card(&paused, None, Some(&live));
+    assert!(
+        card.contains("Phase: <code>paused</code> · 2/5 files"),
+        "paused card should carry the file counter, got: {card}"
+    );
+    assert!(
+        card.contains("Progress: ▰▰▰▰▱▱▱▱▱▱ · 40% · 2.0 GB"),
+        "paused card should keep the bar and bytes, got: {card}"
+    );
+    assert!(
+        !card.contains("/s"),
+        "paused card has no live speed, got: {card}"
+    );
+}
+
+#[test]
+fn chunked_telemetry_without_a_total_degrades_to_bytes_and_speed() {
+    let downloading = job(JobPhase::Downloading);
+    let live = progress(2 * KIB, None, KIB, 0, 1, 2 * KIB, None);
+    let card = job_card(&downloading, None, Some(&live));
+    assert!(
+        card.contains("Progress: 2.0 KB · 1.0 KB/s"),
+        "unknown totals drop the fractions but keep the speed, got: {card}"
+    );
+}
+
+#[test]
+fn status_text_renders_compact_live_progress() {
+    // Single file: percent, done/total and the live speed in parentheses.
+    let single = job(JobPhase::Downloading);
+    let id = single.id;
+    let mut snap = snapshot(vec![single]);
+    snap.progress.insert(
+        id,
+        progress(
+            3 * GIB,
+            Some(10 * GIB),
+            84 * MIB,
+            0,
+            1,
+            3 * GIB,
+            Some(10 * GIB),
+        ),
+    );
+    let text = status_text(&snap);
+    assert!(
+        text.contains("— 30% (3.0 GB / 10.0 GB · 84.0 MB/s)"),
+        "single-file status line should carry the compact telemetry, got: {text}"
+    );
+
+    // Multi-file: the bundle fraction plus the file counter, no totals.
+    let multi = job(JobPhase::Downloading);
+    let id = multi.id;
+    let mut snap = snapshot(vec![multi]);
+    snap.progress.insert(
+        id,
+        progress(4831838208, None, 78 * MIB, 1, 5, 60, Some(100)),
+    );
+    let text = status_text(&snap);
+    assert!(
+        text.contains("— 32% (4.5 GB · file 2/5 · 78.0 MB/s)"),
+        "multi-file status line should interpolate the bundle fraction, got: {text}"
+    );
 }
 
 #[test]
@@ -249,7 +411,7 @@ fn job_card_bounds_oversized_names_and_errors() {
     let mut big = job(JobPhase::Failed);
     big.name = "n".repeat(5_000);
     big.error = Some("e&<x".repeat(3_000));
-    let card = job_card(&big, None);
+    let card = job_card(&big, None, None);
     assert!(card.chars().count() <= MESSAGE_LIMIT);
     assert!(card.contains('…'));
     // Tags stay balanced and the only raw `<` are our own four tags.

@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{DownloadConfig, PathsConfig},
-    domain::{DiskSpace, JobId, JobPhase, JobRecord, TorrentStatus},
+    domain::{DiskSpace, DownloadProgress, JobId, JobPhase, JobRecord, TorrentStatus},
     error::Result,
     traits::{Downloader, Notifier, StateStore, TorrentBuilder, TorrentEngine},
 };
@@ -50,13 +50,18 @@ pub struct StatusSnapshot {
     pub torrents: Vec<TorrentStatus>,
     pub torrents_error: Option<String>,
     pub disk: Option<DiskSpace>,
+    /// Live in-memory download telemetry per job (in-flight only; absent for
+    /// queued, paused-forever, failed, and seeding jobs).
+    pub progress: HashMap<JobId, DownloadProgress>,
 }
 
-/// The shared mutable job state: the record table plus one active worker run
-/// per job, guarded by a single lock so transitions and deletions serialize.
+/// The shared mutable job state: the record table, one active worker run per
+/// job, and the live download progress per in-flight job, guarded by a single
+/// lock so transitions and deletions serialize.
 pub(crate) struct JobTable {
     pub(crate) jobs: HashMap<JobId, JobRecord>,
     pub(crate) runs: HashMap<JobId, Run>,
+    pub(crate) live_progress: HashMap<JobId, DownloadProgress>,
 }
 
 /// One worker execution for a single job.
@@ -107,6 +112,7 @@ impl JobManager {
             table: Arc::new(RwLock::new(JobTable {
                 jobs: HashMap::new(),
                 runs: HashMap::new(),
+                live_progress: HashMap::new(),
             })),
             persist_lock: Arc::new(tokio::sync::Mutex::new(())),
             next_generation: Arc::new(AtomicU64::new(0)),
@@ -184,6 +190,13 @@ impl JobManager {
         self.table.read().await.jobs.get(&job_id).cloned()
     }
 
+    /// The live in-memory download telemetry for a job, if a progress tick
+    /// has been reported and the job has not since settled into hashing,
+    /// seeding, failed, or been deleted. Purely in-memory: never persisted.
+    pub async fn get_progress(&self, job_id: JobId) -> Option<DownloadProgress> {
+        self.table.read().await.live_progress.get(&job_id).copied()
+    }
+
     /// Best-effort live Transmission status lookup for a single torrent hash.
     pub async fn get_torrent(&self, info_hash: &str) -> Option<TorrentStatus> {
         self.engine.get_torrent(info_hash).await.ok().flatten()
@@ -199,6 +212,7 @@ impl JobManager {
     /// runtime, since `statvfs` blocks).
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let jobs = self.sorted_jobs().await;
+        let progress = self.table.read().await.live_progress.clone();
         let (torrents, torrents_error) = match self.engine.list_torrents().await {
             Ok(torrents) => (torrents, None),
             Err(err) => (Vec::new(), Some(err.to_string())),
@@ -215,6 +229,7 @@ impl JobManager {
             torrents,
             torrents_error,
             disk,
+            progress,
         }
     }
 

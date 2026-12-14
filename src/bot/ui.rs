@@ -3,13 +3,15 @@
 //! keyboard matrices.
 
 mod lines;
+mod progress;
 
 use crate::{
-    domain::{JobRecord, TorrentStatus},
+    domain::{DownloadProgress, JobRecord, TorrentStatus},
     manager::StatusSnapshot,
 };
 
 pub use crate::error::human_bytes;
+pub use progress::{BAR_WIDTH, bundle_fraction, file_fraction, percentage, progress_bar};
 
 /// Telegram's hard message-text limit.
 pub const MESSAGE_LIMIT: usize = 4096;
@@ -102,25 +104,22 @@ fn percent(done: u64, total: u64) -> u64 {
     ((done as f64 / total as f64) * 100.0).min(100.0).round() as u64
 }
 
-/// The HTML job card, optionally enriched with a live Transmission status.
-/// Raw fields are bounded *before* escaping, so the card is always valid,
-/// balanced HTML well within [`MESSAGE_LIMIT`].
-pub fn job_card(job: &JobRecord, torrent: Option<&TorrentStatus>) -> String {
+/// The HTML job card, optionally enriched with a live Transmission status
+/// and live download telemetry. Raw fields are bounded *before* escaping, so
+/// the card is always valid, balanced HTML well within [`MESSAGE_LIMIT`].
+pub fn job_card(
+    job: &JobRecord,
+    torrent: Option<&TorrentStatus>,
+    progress: Option<&DownloadProgress>,
+) -> String {
     let mut lines = vec![
         format!("📦 <b>{}</b>", truncate_escaped(&job.name, NAME_LIMIT)),
-        format!("Phase: <code>{}</code>", job.phase),
+        lines::phase_line(job, progress),
     ];
     if job.info_hash.is_some() {
         lines.push(lines::size_segment(job, torrent));
-    } else if let Some(total) = job.total_bytes {
-        lines.push(format!(
-            "Progress: {}",
-            lines::progress_segment(job.downloaded_bytes, total)
-        ));
-    } else if job.downloaded_bytes > 0 {
-        // A bundle/chunked transfer without a known total yet: show the
-        // downloaded bytes alone; a freshly queued job shows nothing.
-        lines.push(format!("Progress: {}", human_bytes(job.downloaded_bytes)));
+    } else if let Some(segment) = lines::pre_seeding_segment(job, progress) {
+        lines.push(format!("Progress: {segment}"));
     }
     if let Some(torrent) = torrent {
         lines.push(format!(
@@ -142,7 +141,7 @@ pub fn queued_text(job: &JobRecord) -> String {
     format!(
         "✅ Queued <b>{}</b>\n\n{}",
         truncate_escaped(&job.name, NAME_LIMIT),
-        job_card(job, None)
+        job_card(job, None, None)
     )
 }
 
@@ -218,7 +217,7 @@ pub fn status_text(snapshot: &StatusSnapshot) -> String {
     let mut used = lines.chars().count();
     let mut hidden = 0;
     for job in &snapshot.jobs {
-        let line = lines::status_job_line(job, &snapshot.torrents);
+        let line = lines::status_job_line(job, &snapshot.torrents, snapshot.progress.get(&job.id));
         let width = line.chars().count() + 1; // + trailing newline
         if used + width + FOOTER_RESERVE > MESSAGE_LIMIT {
             hidden += 1;

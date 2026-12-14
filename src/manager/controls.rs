@@ -102,6 +102,7 @@ impl JobManager {
             if let Some(run) = table.runs.remove(&job_id) {
                 run.token.cancel();
             }
+            table.live_progress.remove(&job_id);
             record
         };
         // A pre-seeding job (no info hash yet) has no torrent to keep: once
@@ -158,6 +159,7 @@ impl JobManager {
             if let Some(run) = table.runs.remove(&job_id) {
                 run.token.cancel();
             }
+            table.live_progress.remove(&job_id);
             record
         };
         // Same staging policy as `delete`: an already-unwound worker's job

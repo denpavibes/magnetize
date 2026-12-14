@@ -49,8 +49,9 @@ async fn stale_refresh(manager: &JobManager, job: &JobRecord, toast: &str) -> Bo
         Some(hash) => manager.get_torrent(hash).await,
         None => None,
     };
+    let progress = manager.get_progress(job.id).await;
     BotResponse::SendWithToast {
-        text: ui::job_card(job, torrent.as_ref()),
+        text: ui::job_card(job, torrent.as_ref(), progress.as_ref()),
         keyboard: Some(job_keyboard(job)),
         toast: toast.to_owned(),
     }

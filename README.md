@@ -59,7 +59,10 @@ While a job is still pre-seeding, **❌ Cancel** is two-step: ❌ Confirm Cancel
 purges the staged partial files, ↩ Keep backs out. Once the torrent is live,
 **Delete** takes over: 🗑 prompts for **Torrent only**, **Torrent + files**,
 or **Cancel**. Seeding job cards show the payload **Size** plus live peer
-counts, upload speed, and share ratio.
+counts, upload speed, and share ratio. While a job is downloading, its card
+shows a Unicode block progress bar with the percentage, downloaded bytes out
+of the total, and the live download speed; `/status` carries a compact
+per-job version of the same telemetry.
 
 ## Configuration
 

@@ -11,8 +11,9 @@ use common::{
     record, torrent_status, wait_phase,
 };
 use magnetize::{
-    domain::{DiskSpace, DownloadProgress, JobPhase, Notification, TorrentArtifact},
+    domain::{DiskSpace, DownloadProgress, JobId, JobPhase, Notification, TorrentArtifact},
     error::{MagnetizeError, Result},
+    manager::JobManager,
     traits::{Downloader, StateStore, TorrentBuilder},
 };
 use std::path::{Path, PathBuf};
@@ -555,6 +556,184 @@ async fn unlink_failure_restores_the_record() {
     assert!(err.to_string().contains("not-a-file.torrent"), "{err}");
     let restored = h.manager.get_job(seeded.id).await.expect("record restored");
     assert_eq!(restored.phase, JobPhase::Seeding);
+}
+
+/// Emits two live-speed ticks at the start of a download, then parks until
+/// the test releases it — a sampling window for `get_progress` while the
+/// job is `Downloading` (pause / delete / failure / completion scenarios).
+struct TelemetryGate {
+    entered: mpsc::Sender<()>,
+    release: Arc<Notify>,
+    fail: bool,
+}
+
+#[async_trait]
+impl Downloader for TelemetryGate {
+    async fn download_job(
+        &self,
+        _urls: &[String],
+        _staging_dir: &Path,
+        downloads_dir: &Path,
+        output_name: Option<&str>,
+        _cancel: CancellationToken,
+        progress_tx: mpsc::Sender<DownloadProgress>,
+    ) -> Result<PathBuf> {
+        for bytes in [16u64, 32] {
+            progress_tx
+                .send(DownloadProgress {
+                    downloaded_bytes: bytes,
+                    total_bytes: Some(64),
+                    speed_bps: 1024,
+                    completed_files: 0,
+                    total_files: 1,
+                    current_file_bytes: bytes,
+                    current_file_total: Some(64),
+                })
+                .await
+                .ok();
+        }
+        let _ = self.entered.send(()).await;
+        self.release.notified().await;
+        if self.fail {
+            return Err(MagnetizeError::Http("telemetry gate failed".to_owned()));
+        }
+        let name = output_name
+            .map(str::to_owned)
+            .unwrap_or("model.bin".to_owned());
+        let path = downloads_dir.join(name);
+        std::fs::write(&path, vec![0xAB; 64]).map_err(|err| MagnetizeError::io(&path, err))?;
+        Ok(path)
+    }
+
+    async fn cleanup_staging(
+        &self,
+        _urls: &[String],
+        _staging_dir: &Path,
+        _output_name: Option<&str>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn available_space(&self, _path: &Path) -> Result<DiskSpace> {
+        Ok(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        })
+    }
+}
+
+/// Polls until the job reports live telemetry, panicking after ~5 seconds.
+async fn wait_progress(manager: &JobManager, job_id: JobId) -> DownloadProgress {
+    for _ in 0..200 {
+        if let Some(progress) = manager.get_progress(job_id).await {
+            return progress;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("job {job_id} never reported live progress");
+}
+
+fn telemetry_harness(fail: bool) -> (Harness, mpsc::Receiver<()>, Arc<Notify>) {
+    let (entered_tx, entered_rx) = mpsc::channel(1);
+    let release = Arc::new(Notify::new());
+    let gate = Arc::new(TelemetryGate {
+        entered: entered_tx,
+        release: Arc::clone(&release),
+        fail,
+    });
+    let h = Harness::build_with_parts(gate, Arc::new(ScriptedBuilder::ok()), 2);
+    (h, entered_rx, release)
+}
+
+#[tokio::test]
+async fn live_progress_is_sampled_during_download_and_cleared_on_seeding() {
+    let (h, mut entered_rx, release) = telemetry_harness(false);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+
+    // The last tick is live: the snapshot mirrors the telemetry table.
+    let progress = wait_progress(&h.manager, job.id).await;
+    assert_eq!(progress.downloaded_bytes, 32);
+    assert_eq!(progress.speed_bps, 1024);
+    assert!(
+        h.manager
+            .status_snapshot()
+            .await
+            .progress
+            .contains_key(&job.id)
+    );
+
+    // Seeding ends the telemetry: the live table entry is removed.
+    release.notify_one();
+    wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    assert!(h.manager.get_progress(job.id).await.is_none());
+    assert!(h.manager.status_snapshot().await.progress.is_empty());
+}
+
+#[tokio::test]
+async fn pause_zeroes_the_live_speed_without_losing_position() {
+    let (h, mut entered_rx, release) = telemetry_harness(false);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+    wait_progress(&h.manager, job.id).await;
+
+    // Pausing keeps the position but pins the speed to zero on the transition.
+    h.manager.pause(job.id).await.unwrap();
+    let paused = h
+        .manager
+        .get_progress(job.id)
+        .await
+        .expect("telemetry survives the pause");
+    assert_eq!(paused.speed_bps, 0);
+    assert_eq!(paused.downloaded_bytes, 32);
+
+    // The unwinding worker settles into `Paused` without reviving the rate.
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let paused = h
+        .manager
+        .get_progress(job.id)
+        .await
+        .expect("telemetry still there");
+    assert_eq!(paused.speed_bps, 0);
+    assert_eq!(
+        h.manager.get_job(job.id).await.expect("job").phase,
+        JobPhase::Paused
+    );
+}
+
+#[tokio::test]
+async fn a_failed_job_clears_its_live_telemetry() {
+    let (h, mut entered_rx, release) = telemetry_harness(true);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+    wait_progress(&h.manager, job.id).await;
+
+    release.notify_one();
+    wait_phase(&h.manager, job.id, JobPhase::Failed).await;
+    assert!(h.manager.get_progress(job.id).await.is_none());
+    assert!(h.manager.status_snapshot().await.progress.is_empty());
+}
+
+#[tokio::test]
+async fn delete_clears_the_live_telemetry() {
+    let (h, mut entered_rx, release) = telemetry_harness(false);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    entered_rx.recv().await.expect("downloader parked");
+    wait_progress(&h.manager, job.id).await;
+
+    h.manager.delete(job.id, true).await.unwrap();
+    assert!(h.manager.get_progress(job.id).await.is_none());
+
+    // The parked worker unwinds without resurrecting anything.
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.manager.get_progress(job.id).await.is_none());
+    assert!(h.manager.get_job(job.id).await.is_none());
 }
 
 /// A builder that parks inside `build` until released by the test, so a job

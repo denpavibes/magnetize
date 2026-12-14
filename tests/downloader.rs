@@ -145,10 +145,23 @@ async fn fresh_download_with_content_disposition_and_progress() {
         events.push(event);
     }
     assert!(!events.is_empty(), "progress events expected");
+    // The final event is the post-`sync_all` boundary tick: the file is
+    // complete (`completed_files = 1`) with the speed pinned to zero, while
+    // the streaming ticks before it carried the live rate.
     let last = events.last().expect("at least one event");
     assert_eq!(last.downloaded_bytes, data.len() as u64);
     assert_eq!(last.total_bytes, Some(data.len() as u64));
-    assert!(last.speed_bps > 0, "speed must be reported");
+    assert_eq!(last.speed_bps, 0);
+    assert_eq!(last.completed_files, 1);
+    assert_eq!(last.total_files, 1);
+    assert_eq!(last.current_file_bytes, data.len() as u64);
+    assert_eq!(last.current_file_total, Some(data.len() as u64));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.speed_bps > 0 && event.completed_files == 0),
+        "a streaming tick must report the live speed"
+    );
 
     // Staging root is cleaned up after a successful job.
     assert!(!job_root(&box_, &urls, None).exists());
@@ -674,6 +687,70 @@ async fn multi_url_progress_climbs_monotonically_without_a_total() {
             .any(|event| event.downloaded_bytes == first.len() as u64),
         "first member boundary reported: {events:?}"
     );
+}
+
+#[tokio::test]
+async fn multi_url_416_member_lands_its_boundary_tick_before_streaming() {
+    let server = MockServer::start().await;
+    let first = content(2 * 1024, 221);
+    let second = content(4 * 1024, 222);
+    // The first member is already fully staged, so every ranged request is
+    // answered with `416` and its boundary tick fires without streaming.
+    Mock::given(method("GET"))
+        .and(path("/a.bin"))
+        .respond_with(
+            ResponseTemplate::new(416)
+                .insert_header("content-range", format!("bytes */{}", first.len())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/b.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(second.clone()))
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let urls = urls(&[
+        &format!("{}/a.bin", server.uri()),
+        &format!("{}/b.bin", server.uri()),
+    ]);
+    seed_part(&box_, &urls, None, &first);
+    let (tx, mut rx) = mpsc::channel(256);
+    downloader()
+        .download_job(
+            &urls,
+            box_.staging(),
+            box_.downloads(),
+            None,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .expect("bundle downloads");
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(!events.is_empty(), "progress events reported");
+    // The already-complete member's zero-speed boundary tick arrives first.
+    let boundary = events.first().expect("first tick");
+    assert_eq!(boundary.completed_files, 1);
+    assert_eq!(boundary.downloaded_bytes, first.len() as u64);
+    assert_eq!(boundary.speed_bps, 0);
+    assert_eq!(boundary.total_bytes, None);
+    // The second member streams at a live speed (its ticks count the first
+    // member's bytes cumulatively), then closes with its own boundary tick.
+    assert!(
+        events.iter().any(|event| event.speed_bps > 0
+            && event.completed_files == 1
+            && event.current_file_total == Some(second.len() as u64)),
+        "streaming ticks for the second member: {events:?}"
+    );
+    let last = events.last().expect("last tick");
+    assert_eq!(last.completed_files, 2);
+    assert_eq!(last.downloaded_bytes, (first.len() + second.len()) as u64);
+    assert_eq!(last.speed_bps, 0);
 }
 
 #[tokio::test]

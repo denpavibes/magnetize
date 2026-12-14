@@ -208,8 +208,9 @@ impl BotCore {
             Some(hash) => self.manager.get_torrent(hash).await,
             None => None,
         };
+        let progress = self.manager.get_progress(job.id).await;
         BotResponse::Send {
-            text: ui::job_card(job, torrent.as_ref()),
+            text: ui::job_card(job, torrent.as_ref(), progress.as_ref()),
             keyboard: Some(job_keyboard(job)),
         }
     }

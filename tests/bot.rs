@@ -307,6 +307,40 @@ async fn status_lists_disk_transmission_and_jobs() {
 }
 
 #[tokio::test]
+async fn refresh_renders_the_bar_and_live_speed_while_downloading() {
+    // `ProgressGate` parks the job mid-download after one live tick, so the
+    // Refresh card can render the telemetry bar and speed.
+    let h = Harness::build(
+        vec![Outcome::ProgressGate {
+            contents: vec![0u8; 4096],
+        }],
+        1,
+    );
+    let bot = core(&h);
+    let job = h.manager.enqueue(vec![url("model")], None).await.unwrap();
+    wait_phase(&h.manager, job.id, JobPhase::Downloading).await;
+    // Wait for the tick to land in the manager's live telemetry table.
+    let mut progress = None;
+    for _ in 0..200 {
+        progress = h.manager.get_progress(job.id).await;
+        if progress.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let progress = progress.expect("live telemetry recorded");
+    assert_eq!(progress.speed_bps, 2 * 1024 * 1024);
+    let card = bot.on_callback(OWNER, &format!("f:{}", hex(job.id))).await;
+    let BotResponse::Send { text, .. } = card else {
+        panic!("expected Send, got {card:?}");
+    };
+    assert!(
+        text.contains("Progress: ▰▰▰▰▰▱▱▱▱▱ · 50% · 2.0 KB / 4.0 KB · 2.0 MB/s"),
+        "card should carry the telemetry bar and speed, got: {text}"
+    );
+}
+
+#[tokio::test]
 async fn callback_codec_round_trips_and_stays_under_the_wire_limit() {
     let id = Uuid::new_v4();
     let actions = [
