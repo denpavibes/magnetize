@@ -88,66 +88,12 @@ retry_attempts = 5
 - Removed `Verify:` from seeding cards and `/status`, switched seeding cards (`info_hash.is_some()`) from `Progress:` to `Size:`, accumulated monotonic `downloaded_bytes` across multi-URL downloads, and persisted `artifact.total_size` in `mark_seeded`.
 - Moved `human_bytes` to `src/error.rs` (re-exported from `src/bot/ui.rs`) and formatted `InsufficientDiskSpace` in human-readable units with `(short by ...)` collision disambiguation. Released as `v0.1.2`.
 
----
+### Phase 10 — Interpolated Progress Bar & Live Download Speed (`v0.1.3`) `[DONE]`
+- Extended `DownloadProgress` with per-file bundle telemetry (`completed_files`, `total_files`, `current_file_bytes`, `current_file_total`) emitted on every tick, with clean file-boundary ticks (including `416` already-complete files) for multi-URL jobs; `state.json` schema unchanged.
+- Added transient `live_progress` tracking in `JobManager` (speed zeroed on `pause()`, cleared on `Hashing`/`Seeding`/`Failed`/`delete()`/`cancel_pre_seeding()`) exposed via `get_progress()` and `StatusSnapshot.progress`.
+- Rendered `▰▰▰▱…` Unicode block progress bars and live speed in job cards and compact `/status` lines: single-space `<bar> <pct>% · bytes[ · speed/s]` via `pre_seeding_line`/`bar_line`/`speed_segment`, with `Progress:` byte fallbacks for chunked or telemetry-less states.
+- QA follow-up: generation-guarded `apply_progress` (matching run generation, live token, and `Downloading` phase) so stale ticks from paused or cancelled workers cannot revive the speed or resurrect telemetry. Released as `v0.1.3`.
 
 ## Active / Upcoming Phase
 
-### Phase 10 — Interpolated Progress Bar & Live Download Speed (`v0.1.3`) `[NEXT]`
-
-**Goal:** Give downloading job cards immediate visual progress and live transfer speed for both single-file and multi-file bundles without adding pre-flight `HEAD` requests or changing the persisted `state.json` schema.
-
-1. **Extended In-Memory Download Telemetry (`src/domain.rs`):**
-   - Extend `DownloadProgress` with per-file bundle progress fields:
-     - `completed_files: usize` (count of fully completed files in the job)
-     - `total_files: usize` (total URLs in the job; `1` for single-file)
-     - `current_file_bytes: u64` (bytes downloaded so far for the active file)
-     - `current_file_total: Option<u64>` (`Content-Length` / `Content-Range` total of the active file, if known)
-   - Keep `JobRecord` and `state.json` serialization schema completely unchanged (zero migration needed on VPS).
-
-2. **Downloader Per-File Progress Emission (`src/downloader.rs`, `src/downloader/fetch.rs` — keep every file strictly `< 300 LOC`):**
-   - Note: `src/downloader/fetch.rs` is at 292 LOC; keep it `< 300 LOC` (extract a small `src/downloader/progress.rs` helper or pass a compact context struct if needed).
-   - Populate `completed_files`, `total_files`, `current_file_bytes`, and `current_file_total` on every emitted `DownloadProgress` tick.
-   - Single-URL jobs (`total_files == 1`): emit `completed_files: 0` while streaming, `total_bytes: file_total`, and emit a final boundary tick (`completed_files: 1`, `current_file_bytes: final_size`, `current_file_total: Some(final_size)`, `speed_bps: 0`) upon completion.
-   - Multi-URL jobs (`total_files > 1`): keep cumulative `downloaded_bytes = completed_bytes.saturating_add(file_downloaded)` and `total_bytes: None` during streaming, and emit a clean file-boundary tick immediately after each file finishes (including `416` already-complete files) with `completed_files = index + 1`, `current_file_bytes = 0`, `current_file_total = None` so Refresh reflects completed files immediately even while connecting to the next URL.
-
-3. **Transient Live Progress Tracking in `JobManager` (`src/manager.rs`, `src/manager/transitions.rs`, `src/manager/controls.rs`, `src/manager/pipeline.rs`):**
-   - Store transient `live_progress: HashMap<JobId, DownloadProgress>` inside `JobTable` (never persisted to `state.json`), mirroring how live `TorrentStatus` is handled for seeding jobs:
-     - Update on every `DownloadProgress` tick during `Downloading` (still without hammering `StateStore::save()`).
-     - On `pause()` / cancelled-to-`Paused`: preserve the last `DownloadProgress` entry in memory with `speed_bps = 0` so paused cards still show where multi-file progress stopped without displaying a stale download speed.
-     - Remove the entry on `Hashing`, `Seeding`, `Failed`, `delete()`, and `cancel_pre_seeding()` so no stale telemetry leaks.
-   - Expose `JobManager::get_progress(&self, job_id: JobId) -> Option<DownloadProgress>` and include `pub progress: HashMap<JobId, DownloadProgress>` on `StatusSnapshot`.
-
-4. **Unicode Block Progress Bar & Live Speed UI (`src/bot/ui.rs`, `src/bot/ui/lines.rs`, `src/bot/mod.rs` — keep every file strictly `< 300 LOC`):**
-   - Add pure helpers:
-     - `pub fn progress_bar(fraction: f64, width: usize) -> String` using 10-cell (`BAR_WIDTH = 10`) Unicode blocks `▰` (filled) and `▱` (empty). Clamp `NaN`/negative to `0.0` and `>= 1.0` to `1.0`. Never show all `width` cells filled for `fraction < 1.0` (cap filled count at `width.saturating_sub(1)` when `fraction < 1.0`).
-     - Interpolated progress fraction helper:
-       - Single-file (`urls.len() <= 1`): true byte fraction `downloaded / total` when `total > 0` (`None` if unknown chunked total).
-       - Multi-file (`urls.len() > 1`): when live progress has `total_files > 0`, compute `1.0` if `completed_files >= total_files`, else `((completed_files as f64 + current_file_frac) / total_files as f64).clamp(0.0, 1.0)` where `current_file_frac` is `(current_file_bytes / current_file_total).clamp(0.0, 1.0)` (or `0.0` if active file total is unknown).
-     - Display percentage helper: `100` when `fraction >= 1.0`, else `((fraction * 100.0).round() as u8).min(99)` (never prints `100%` prematurely at `99.6%`).
-   - Update `job_card` (taking `progress: Option<&DownloadProgress>` alongside `torrent: Option<&TorrentStatus>`):
-     - Seeding / paused-with-`info_hash`: unchanged (`Size:`, `Peers · Up · Speed · Ratio`).
-     - Single-file pre-seeding with known `total > 0`:
-       `▰▰▰▱▱▱▱▱▱▱ 30% · 3.0 GB / 10.0 GB` (+ ` · 84.2 MB/s` when `phase == Downloading` and `speed_bps > 0`).
-     - Single-file pre-seeding with unknown total (`downloaded_bytes > 0`):
-       `Progress: 4.5 GB` (+ ` · 84.2 MB/s` when `phase == Downloading` and `speed_bps > 0`).
-     - Multi-file pre-seeding with live progress:
-       - Active file indicator on `Phase:` line:
-         - When `phase == Downloading`: `Phase: <code>downloading</code> · File 2/5 (60%)` (omit `(pct%)` if active file total is unknown).
-         - When `phase == Paused`: `Phase: <code>paused</code> · 2/5 files` (when `completed_files > 0`).
-       - Progress line: `▰▰▰▱▱▱▱▱▱▱ 32% · 4.5 GB` (+ ` · 78.5 MB/s` when `phase == Downloading` and `speed_bps > 0`).
-     - Multi-file pre-seeding without live progress (e.g., after daemon restart while `Paused`): fall back cleanly to `Progress: 4.5 GB` when `downloaded_bytes > 0`.
-   - Update compact `/status` lines (`status_job_line` in `src/bot/ui/lines.rs`):
-     - Keep single-line compactness (no block bar in `/status`):
-       - Single-file with total: ` — 30% (3.0 GB / 10.0 GB · 84.2 MB/s)` (omit speed if 0 or not `Downloading`).
-       - Multi-file with live progress: ` — 32% (4.5 GB · file 2/5 · 78.5 MB/s)` (omit speed if 0 or not `Downloading`).
-       - Seeding lines: unchanged.
-
-5. **Release Bump & Docs:**
-   - Bump `Cargo.toml` `package.version` from `"0.1.2"` to `"0.1.3"` and update `Cargo.lock` (zero dependency changes).
-   - Briefly update `README.md` if needed to document the downloading progress bar and live download speed.
-
-6. **Acceptance & Tests:**
-   - `tests/bot_ui.rs`: `progress_bar` edge cases (`0.0`, `0.3`, `0.5`, `0.996` -> 9 filled / `99%`, `1.0` -> 10 filled / `100%`, `NaN`, negative, `> 1.0`, `width == 0`), single-file bar + speed, chunked unknown-total fallback, multi-file interpolated bar + active file `(pct%)` + speed, paused multi-file zeroed-speed rendering, `/status` compact single/multi-file rendering, and unchanged seeding cards.
-   - `tests/downloader.rs`: verify per-file telemetry (`completed_files`, `total_files`, `current_file_bytes`, `current_file_total`) and file-boundary ticks across both single-URL and multi-URL downloads (including `416` already-complete files).
-   - `tests/manager.rs` & `tests/bot.rs`: verify `live_progress` tracking during `Downloading`, speed zeroing on `Paused`, cleanup on `Hashing`/`Seeding`/`Failed`/`delete`, and live progress wired into `Refresh` cards and `/status`.
-   - Gates: `just check` green (`>= 85%` line coverage), `cargo build --release --locked` + `--config` guard, `cargo nextest run --test transmission --run-ignored ignored-only` with zero orphan daemons, `cargo tree` free of `openssl-sys`/`native-tls`, and all `src/` files strictly `< 300 LOC`.
+_No phases remain; Phase 10 ships as `v0.1.3`._
