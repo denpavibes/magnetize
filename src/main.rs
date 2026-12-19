@@ -3,10 +3,16 @@
 //! client, Telegram bot), recovers persisted jobs, and runs the dispatcher
 //! until Ctrl-C.
 
-use std::{net::IpAddr, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::Parser;
 use teloxide::Bot;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use magnetize::{
@@ -15,6 +21,7 @@ use magnetize::{
     downloader::HttpDownloader,
     error::Result,
     manager::{JobManager, ManagerConfig},
+    rss::server,
     state::JsonStateStore,
     torrent::V1TorrentBuilder,
     traits::{Downloader, Notifier, StateStore, TorrentBuilder, TorrentEngine},
@@ -26,6 +33,9 @@ const IP_ENDPOINTS: [&str; 2] = ["https://api.ipify.org", "https://ifconfig.me/i
 
 /// Public-IP probe timeout.
 const IP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Grace period for the RSS feed server to drain after shutdown is cancelled.
+const RSS_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "magnetize", about = "VPS-to-BitTorrent Telegram bot")]
@@ -87,11 +97,52 @@ async fn run(config_path: &std::path::Path) -> Result<()> {
         "recovered job state"
     );
 
+    // Optional RSS feed server: the listener binds before the dispatcher
+    // starts so a bad `bind_addr` fails fast with a clear error.
+    let mut rss_handle = None;
+    let rss_shutdown = CancellationToken::new();
+    if let Some(rss_cfg) = &config.rss {
+        let listener = server::bind(&rss_cfg.bind_addr).await?;
+        if rss_cfg
+            .bind_addr
+            .parse::<SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_unspecified())
+        {
+            tracing::warn!(
+                addr = %rss_cfg.bind_addr,
+                "RSS feed server bound to an unspecified address: the feed is plain\n\
+                 HTTP with auth tokens in the URL path — terminate TLS in a reverse\n\
+                 proxy or publish the port on host loopback only"
+            );
+        }
+        let app = server::router(
+            Arc::new(manager.clone()),
+            rss_cfg.clone(),
+            config.telegram.allowed_user_ids.clone(),
+        );
+        rss_handle = Some(tokio::spawn(server::serve(
+            listener,
+            app,
+            rss_shutdown.clone(),
+        )));
+        tracing::info!(addr = %rss_cfg.bind_addr, "RSS feed server listening");
+    }
+
     let core = Arc::new(BotCore::new(
         manager.clone(),
         config.telegram.allowed_user_ids.clone(),
+        config.rss.clone(),
     ));
     run_dispatcher(bot, core).await;
+    if let Some(handle) = rss_handle {
+        rss_shutdown.cancel();
+        match tokio::time::timeout(RSS_SHUTDOWN_GRACE, handle).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => tracing::error!(%err, "RSS feed server exited with an error"),
+            Ok(Err(err)) => tracing::error!(%err, "RSS feed server task failed"),
+            Err(_) => tracing::error!("RSS feed server did not drain in time"),
+        }
+    }
     manager.shutdown().await;
     tracing::info!("dispatcher stopped; shutdown complete");
     Ok(())

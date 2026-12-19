@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use chrono::Utc;
 use magnetize::{
     bot::ui::{
-        BAR_WIDTH, MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, cancel_done_text, cancel_prompt_text,
-        escape_html, human_bytes, job_card, percentage, progress_bar, queued_text, started_text,
-        status_text, truncate, truncate_escaped,
+        BAR_WIDTH, FEED_DISABLED, MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, cancel_done_text,
+        cancel_prompt_text, escape_html, feed_text, human_bytes, job_card, percentage,
+        progress_bar, queued_text, started_text, status_text, truncate, truncate_escaped,
     },
     domain::{DiskSpace, DownloadProgress, JobPhase, JobRecord, TorrentStatus, TransmissionState},
     manager::StatusSnapshot,
@@ -579,4 +579,30 @@ fn started_text_bounds_the_notification_name() {
     assert!(text.contains('…'));
     assert!(text.chars().count() <= NOTIFY_NAME_LIMIT + 16);
     assert_eq!(text.matches('<').count(), 2);
+}
+
+#[test]
+fn feed_text_escapes_the_url_and_carries_the_privacy_notice() {
+    let text = feed_text("https://rss.test/feed/abc&x=<y>");
+    assert!(
+        text.contains("<code>https://rss.test/feed/abc&amp;x=&lt;y&gt;</code>"),
+        "{text}"
+    );
+    // The note warns about the embedded secret and points at RSS readers.
+    assert!(text.contains("private"), "{text}");
+    assert!(text.contains("qBittorrent"), "{text}");
+    // Only complete, entity-safe markup: the URL's `<y>` became `&lt;y&gt;`,
+    // so the sole raw angle brackets are the header's and code span's tags.
+    assert!(!text.contains("<y>"), "{text}");
+    assert_eq!(text.matches('<').count(), 4);
+    assert_eq!(text.matches('>').count(), 4);
+}
+
+#[test]
+fn feed_disabled_notice_points_at_the_rss_config_section() {
+    assert!(FEED_DISABLED.contains("not enabled"));
+    assert!(FEED_DISABLED.contains("[rss]"));
+    // The four raw `<` (and `>`) are the header's two tags and the code's.
+    assert_eq!(FEED_DISABLED.matches('<').count(), 4);
+    assert_eq!(FEED_DISABLED.matches('>').count(), 4);
 }

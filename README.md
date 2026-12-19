@@ -49,6 +49,7 @@ is testable without network access.
 | `/add <url>…` (alias `/download`) | Queue one or more URLs; optional `name=NAME`, `-o NAME`, or `--output NAME` (quote names containing spaces) |
 | Paste a bare (multi-line) URL | Same as `/add` |
 | `/status` (alias `/list`) | Disk space, Transmission status, and all jobs |
+| `/feed` | Your personal authenticated RSS feed URL (requires `[rss]` in the config) |
 | `/start`, `/help` | Command overview |
 | Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · ❌ cancel · 🗑 delete |
 
@@ -82,6 +83,8 @@ Key points:
   the Docker Compose network, `http://127.0.0.1:9091/transmission/rpc` on
   bare metal.
 - `public_ip` is optional; when omitted it is auto-detected at startup.
+- `[rss]` is optional: uncomment it to enable the authenticated RSS feed
+  server (see the RSS feed section below).
 - Both secrets are redacted in `Debug` output and logs.
 
 ## Deployment — Docker Compose
@@ -150,6 +153,43 @@ The unit runs as `magnetize:debian-transmission` with `SupplementaryGroups=magne
 (config group access) and `UMask=0002` so seeded files stay group-writable by
 both, and is hardened with `ProtectSystem=strict` (only `/var/magnetize` is
 writable; `/etc/magnetize` is read-only).
+
+## RSS feed (qBittorrent auto-download)
+
+Uncomment `[rss]` in `/etc/magnetize/magnetize.toml`, restart magnetize, and
+send `/feed` to the bot: every whitelisted user gets a personal, HMAC-derived
+feed URL. Paste it into qBittorrent (Tools → Options → RSS) and newly seeded
+torrents auto-download without anyone touching the bot.
+
+```bash
+# 1. Generate the shared secret, then configure the section.
+openssl rand -hex 32
+# [rss]
+# bind_addr = "127.0.0.1:8080"
+# public_url = "http://127.0.0.1:8080"
+# secret = "<the 64-hex string from above>"
+# max_items = 50
+```
+
+The feed speaks plain HTTP with the auth token in the URL path, so never
+expose it on a public interface directly:
+
+- **Bare metal** — keep `bind_addr` on loopback and tunnel from your machine:
+  `ssh -N -L 8080:127.0.0.1:8080 user@vps`, then subscribe to
+  `http://127.0.0.1:8080/feed/<token>`. For a remote client, put a
+  TLS-terminating reverse proxy in front (Nginx):
+
+  ```nginx
+  location /feed/ {
+      proxy_pass http://127.0.0.1:8080;
+  }
+  ```
+
+  and set `public_url = "https://feeds.example.com"`.
+- **Docker Compose** — a container cannot publish a loopback bind, so set
+  `bind_addr = "0.0.0.0:8080"` (magnetize logs a reminder) and publish host
+  loopback only: uncomment the `ports:` entry in `docker-compose.yml`
+  (`"127.0.0.1:8080:8080"`) and use the same SSH tunnel.
 
 ## Development
 

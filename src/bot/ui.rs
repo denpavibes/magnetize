@@ -30,6 +30,19 @@ const FOOTER_RESERVE: usize = 32;
 /// Head-room kept for the "… and N more URL(s)" footer in [`started_text`].
 const NOTIFY_FOOTER_RESERVE: usize = 32;
 
+/// Command overview shown by `/start`, `/help`, and bare (empty) input.
+pub const HELP: &str = concat!(
+    "🧲 <b>magnetize</b>\n\n",
+    "/add &lt;url&gt;… [name=NAME] [-o NAME] [--output NAME] — queue downloads\n",
+    "Quote names with spaces: name=\"My Model\" (—output / –output work too)\n",
+    "/status — disk space, Transmission, and all jobs\n",
+    "/feed — your personal authenticated RSS feed URL\n",
+    "…or just paste a bare URL to queue it.\n\n",
+    "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, ❌ cancel, 🗑 delete.\n\n",
+    "❌ cancel purges a pre-seeding job's staged files; 🗑 delete removes a\n",
+    "finished torrent (optionally with its files)."
+);
+
 /// Escapes the three characters Telegram's HTML parse mode requires.
 pub fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -158,6 +171,26 @@ pub fn cancel_done_text(job: &JobRecord) -> String {
     format!(
         "❌ Cancelled <b>{}</b> — staged files removed.",
         truncate_escaped(&job.name, NAME_LIMIT)
+    )
+}
+
+/// The `/feed` reply when no `[rss]` section is configured.
+pub const FEED_DISABLED: &str = concat!(
+    "📡 <b>RSS feed not enabled</b>\n\n",
+    "Magnetize has no <code>[rss]</code> section in its configuration, so the\n",
+    "authenticated feed server is disabled."
+);
+
+/// The `/feed` reply: the caller's personal feed URL, HTML-escaped inside
+/// `<code>` for one-tap copy, with a note to keep the URL secret (it embeds
+/// the caller's personal auth token) and where to paste it.
+pub fn feed_text(url: &str) -> String {
+    format!(
+        "📡 <b>Your RSS feed URL</b>\n\n<code>{}</code>\n\n\
+         🔒 Keep this URL private — it embeds your personal auth token.\n\
+         Paste it into qBittorrent (or any torrent client) as an RSS feed\n\
+         to auto-download newly seeded torrents.",
+        escape_html(url)
     )
 }
 

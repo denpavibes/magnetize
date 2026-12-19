@@ -1440,3 +1440,62 @@ async fn cleanup_staging_removes_only_the_jobs_root_and_is_idempotent() {
         .unwrap_err();
     assert!(matches!(err, MagnetizeError::InvalidInput(_)), "{err:?}");
 }
+
+#[tokio::test]
+async fn short_read_resumes_from_the_flushed_part_file() {
+    let server = MockServer::start().await;
+    let payload: &[u8] = b"abcdefghij";
+    // Every attempt answers a clean-EOF 206 window: the first request gets a
+    // 4-of-10 slice, the `Range`-carrying retry gets the remainder, so the
+    // short-read hardening completes the resource instead of finalizing short.
+    Mock::given(method("GET"))
+        .and(path("/truncated.bin"))
+        .respond_with(move |req: &Request| {
+            let (range, body): (&str, &[u8]) = if req.headers.contains_key("range") {
+                ("bytes 4-9/10", &payload[4..])
+            } else {
+                ("bytes 0-3/10", &payload[..4])
+            };
+            ResponseTemplate::new(206)
+                .insert_header("content-range", range)
+                .set_body_bytes(body.to_vec())
+        })
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let target = urls(&[format!("{}/truncated.bin", server.uri())]);
+    let dest = run_job(&downloader(), &target, &box_, None)
+        .await
+        .expect("short read resumed to completion");
+    assert_eq!(dest, box_.downloads().join("truncated.bin"));
+    assert_eq!(std::fs::read(&dest).expect("final file"), payload);
+}
+
+#[tokio::test]
+async fn exhausted_short_reads_fail_without_finalizing_a_truncated_file() {
+    let server = MockServer::start().await;
+    // Every attempt answers the same clean-EOF 0-3/10 window: the retry
+    // budget is consumed without ever completing the resource.
+    Mock::given(method("GET"))
+        .and(path("/short.bin"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-3/10")
+                .set_body_bytes(b"abcd".to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    let box_ = sandbox();
+    let target = urls(&[format!("{}/short.bin", server.uri())]);
+    let err = run_job(&downloader(), &target, &box_, None)
+        .await
+        .expect_err("exhausted short reads are fatal");
+    assert!(matches!(err, MagnetizeError::Http(_)), "got {err:?}");
+    // The 4-byte window was never finalized as the whole file.
+    assert!(
+        !box_.downloads().join("short.bin").exists(),
+        "a truncated short read must not be finalized"
+    );
+}

@@ -235,6 +235,15 @@ async fn stream_body(
     file.sync_all()
         .await
         .map_err(|err| MagnetizeError::io(params.part_path, err))?;
+    // A clean EOF before the declared total means the response ended early —
+    // a bounded 206 window or a silently truncated upstream stream. Retry
+    // from the flushed `.part` offset instead of finalizing a short file;
+    // `None` totals (chunked responses) and exact-length streams finish as-is.
+    if let Some(expected) = total.filter(|expected| written < *expected) {
+        return Ok(StreamOutcome::Retry(MagnetizeError::Http(format!(
+            "short read: received {written} of {expected} bytes"
+        ))));
+    }
     // File-boundary tick: the member is complete, so a Refresh landing while
     // the next URL is still connecting already counts this file.
     report_progress(params.progress_tx, params.progress.boundary_tick(written));

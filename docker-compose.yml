@@ -35,6 +35,12 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       RUST_LOG: ${RUST_LOG:-info}
+    # Optional RSS feed server: set [rss] bind_addr = "0.0.0.0:8080" in
+    # magnetize.toml (a container cannot publish a loopback bind) and keep
+    # the host publish on loopback only — plain HTTP with tokens in the URL
+    # path must never face the world without a TLS-terminating proxy:
+    #   ports:
+    #     - "127.0.0.1:8080:8080"
     volumes:
       - /etc/magnetize/magnetize.toml:/etc/magnetize/magnetize.toml:ro
       - /var/magnetize:/var/magnetize

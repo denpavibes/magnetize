@@ -43,3 +43,23 @@ max_concurrent = 2
 min_free_space_mb = 2048
 # Retry attempts per download before the job fails.
 retry_attempts = 3
+
+# ---------------------------------------------------------------------------
+# Optional: authenticated RSS 2.0 feed for torrent clients (e.g. qBittorrent
+# auto-download). Comment the section out — or omit it entirely — to disable
+# the HTTP feed server. Generate the secret with: openssl rand -hex 32
+#
+# SECURITY — the feed speaks plain HTTP and each user's auth token lives in
+# the URL path, so anyone who observes a request learns the token. Keep it
+# off public interfaces:
+#   1. Never bind 0.0.0.0 on a public interface without a TLS-terminating
+#      reverse proxy (Nginx/Caddy) in front.
+#   2. Bare metal: keep bind_addr on loopback and reach the feed through an
+#      SSH tunnel (ssh -N -L 8080:127.0.0.1:8080 user@vps) or the proxy.
+#   3. Docker Compose: bind 0.0.0.0:8080 inside the container and publish
+#      host loopback only — "127.0.0.1:8080:8080" (see docker-compose.yml).
+# [rss]
+# bind_addr = "127.0.0.1:8080"
+# public_url = "http://127.0.0.1:8080"
+# secret = "REPLACE_ME_WITH_64_HEX_CHARS"
+# max_items = 50

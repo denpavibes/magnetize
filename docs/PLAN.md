@@ -138,9 +138,11 @@ retry_attempts = 5
    - Provide `bind(addr)` + `serve(listener, router, shutdown_token)` for clean startup error detection and `CancellationToken`-driven graceful shutdown.
 6. **Tests:** Comprehensive unit + live-loopback integration tests in `tests/config.rs` and `tests/rss.rs`.
 
-### Phase 12 — `/feed` Bot Command, Server Wiring, Deployment Docs & `v0.2.0` `[NEXT]`
+### Phase 12 — `/feed` Bot Command, Server Wiring, Deployment Docs & `v0.2.0` `[DONE]`
 
 **Goal:** Expose `/feed` in Telegram, wire the optional RSS server into `src/main.rs` alongside the bot with graceful shutdown, document safe SSH-tunnel / Nginx / Docker deployment, and release `v0.2.0`.
+
+- Added `/feed` to the bot: `BotCore` takes an `Option<RssConfig>`, authorized users receive their personal `feed_url` HTML-escaped inside `<code>` with a keep-it-secret note (new pure `ui.rs` formatters `feed_text`/`FEED_DISABLED`; `HELP` moved to `ui.rs` and gained the `/feed` line), unauthorized senders drop before dispatch, and `/rss` is deliberately not an alias. `src/main.rs` binds the axum listener before the dispatcher (fail-fast on a bad `bind_addr`), `warn!`s on unspecified-address binds, spawns `rss::serve` with a dedicated `CancellationToken`, and drains it under a 5s timeout alongside `manager.shutdown()`. `stream_body` now treats a clean EOF before the declared total as a short read and retries from the flushed `.part` offset instead of finalizing a truncated file. Deployment docs: commented `[rss]` block with security notes in `config/magnetize.example.toml`, loopback `ports:` guidance in `docker-compose.yml`, and a README RSS section (secret generation, SSH tunnel, Nginx proxy, Docker caveat). Released as `v0.2.0`. `just check` green: 261 tests, 94.29% workspace line coverage.
 
 1. **Telegram `/feed` command (`src/bot/mod.rs`, `src/bot/parser.rs`, `src/bot/ui.rs` — stay strictly `< 300 LOC`):**
    - Support `/feed` ONLY (no `/rss` alias; ignore optional `@botname` suffix if standard for Telegram commands).

@@ -10,7 +10,9 @@ use std::{sync::Arc, time::Duration};
 use common::{Harness, Outcome, ScriptedBuilder, ScriptedDownloader, record, wait_phase};
 use magnetize::{
     bot::{BotCore, BotResponse, CallbackAction, job_keyboard},
+    config::RssConfig,
     domain::{DiskSpace, JobId, JobPhase, JobRecord},
+    rss::auth::feed_url,
 };
 use uuid::Uuid;
 
@@ -39,7 +41,30 @@ fn labels(keyboard: &magnetize::bot::InlineKeyboard) -> Vec<String> {
 }
 
 fn core(harness: &Harness) -> BotCore {
-    BotCore::new(harness.manager.clone(), vec![OWNER])
+    BotCore::new(harness.manager.clone(), vec![OWNER], None)
+}
+
+/// Second whitelisted user for the `/feed` per-user URL test.
+const OTHER: i64 = 77;
+
+/// RSS settings for the `/feed` tests; only `secret` and `public_url`
+/// matter, since `feed_url` derives the token without re-validating.
+fn feed_cfg() -> RssConfig {
+    RssConfig {
+        bind_addr: "127.0.0.1:8080".to_owned(),
+        public_url: "https://rss.test".to_owned(),
+        secret: "feed-secret-0123456789abcdef0123456789abcdef".to_owned(),
+        max_items: 50,
+    }
+}
+
+/// A `BotCore` with the feed enabled and two whitelisted users.
+fn feed_core(harness: &Harness) -> BotCore {
+    BotCore::new(
+        harness.manager.clone(),
+        vec![OWNER, OTHER],
+        Some(feed_cfg()),
+    )
 }
 
 fn expected(id: JobId, prefixes: &[&str]) -> Vec<String> {
@@ -95,6 +120,7 @@ async fn start_help_and_empty_input_render_the_same_help() {
     };
     assert!(text.contains("/add"));
     assert!(text.contains("/status"));
+    assert!(text.contains("/feed"));
     assert!(text.contains("magnetize"));
     assert!(keyboard.is_none());
 }
@@ -111,6 +137,65 @@ async fn unknown_command_suggests_help_and_escapes_html() {
     assert!(text.contains("/help"));
     // The HTML-unsafe characters in the command are escaped.
     assert!(text.contains("bog&amp;gy&lt;x"));
+}
+
+#[tokio::test]
+async fn feed_returns_the_personal_url_for_each_allowed_user() {
+    let h = Harness::build(vec![], 1);
+    let bot = feed_core(&h);
+    let cfg = feed_cfg();
+    let mine = bot.on_message(OWNER, "/feed").await;
+    // The @botname suffix form is accepted like every other command, and
+    // trailing arguments are ignored rather than rejected.
+    assert_eq!(bot.on_message(OWNER, "/feed@magnetize_bot").await, mine);
+    assert_eq!(bot.on_message(OWNER, "/feed extra args").await, mine);
+    let BotResponse::Send { text, keyboard } = mine else {
+        panic!("expected Send, got {mine:?}");
+    };
+    assert!(keyboard.is_none());
+    let expected = feed_url(&cfg, OWNER).expect("owner feed url");
+    assert!(
+        text.contains(&format!("<code>{expected}</code>")),
+        "missing {expected} in {text}"
+    );
+
+    // Each user derives a distinct token, hence a distinct URL.
+    let theirs = bot.on_message(OTHER, "/feed").await;
+    let BotResponse::Send { text, .. } = theirs else {
+        panic!("expected Send, got {theirs:?}");
+    };
+    let other = feed_url(&cfg, OTHER).expect("guest feed url");
+    assert!(
+        text.contains(&format!("<code>{other}</code>")),
+        "missing {other} in {text}"
+    );
+    assert_ne!(expected, other);
+}
+
+#[tokio::test]
+async fn feed_disabled_unauthorized_and_non_alias_routing() {
+    let h = Harness::build(vec![], 1);
+    // Without an `[rss]` section the command answers with the disabled notice.
+    let bot = core(&h);
+    let disabled = bot.on_message(OWNER, "/feed").await;
+    let BotResponse::Send { text, .. } = disabled else {
+        panic!("expected Send, got {disabled:?}");
+    };
+    assert!(text.contains("not enabled"), "{text}");
+    assert!(text.contains("[rss]"), "{text}");
+    // `/rss` is not an alias: it lands in the unknown-command branch.
+    let rss = bot.on_message(OWNER, "/rss").await;
+    let BotResponse::Send { text, .. } = rss else {
+        panic!("expected Send, got {rss:?}");
+    };
+    assert!(text.contains("Unknown command"), "{text}");
+    assert!(text.contains("rss"), "{text}");
+
+    // Unauthorized senders drop silently, even with the feed enabled.
+    assert_eq!(
+        feed_core(&h).on_message(999, "/feed").await,
+        BotResponse::Ignore
+    );
 }
 
 fn url(name: &str) -> String {

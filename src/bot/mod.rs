@@ -20,6 +20,7 @@ use keyboard::delete_keyboard;
 use std::{collections::HashSet, path::PathBuf};
 
 use crate::{
+    config::RssConfig,
     domain::{JobId, JobRecord},
     manager::JobManager,
 };
@@ -58,29 +59,21 @@ pub enum BotResponse {
     Ignore,
 }
 
-const HELP: &str = concat!(
-    "🧲 <b>magnetize</b>\n\n",
-    "/add &lt;url&gt;… [name=NAME] [-o NAME] [--output NAME] — queue downloads\n",
-    "Quote names with spaces: name=\"My Model\" (—output / –output work too)\n",
-    "/status — disk space, Transmission, and all jobs\n",
-    "…or just paste a bare URL to queue it.\n\n",
-    "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, ❌ cancel, 🗑 delete.\n\n",
-    "❌ cancel purges a pre-seeding job's staged files; 🗑 delete removes a\n",
-    "finished torrent (optionally with its files)."
-);
-
 /// Pure controller: whitelists users and turns input into [`BotResponse`]s.
 #[derive(Clone)]
 pub struct BotCore {
     manager: JobManager,
     allowed_user_ids: HashSet<i64>,
+    /// Optional `[rss]` settings; `None` disables the `/feed` reply.
+    rss: Option<RssConfig>,
 }
 
 impl BotCore {
-    pub fn new(manager: JobManager, allowed_user_ids: Vec<i64>) -> Self {
+    pub fn new(manager: JobManager, allowed_user_ids: Vec<i64>, rss: Option<RssConfig>) -> Self {
         Self {
             manager,
             allowed_user_ids: allowed_user_ids.into_iter().collect(),
+            rss,
         }
     }
 
@@ -88,8 +81,8 @@ impl BotCore {
         self.allowed_user_ids.contains(&user_id)
     }
 
-    /// Routes a plain-text message: `/add`, `/status`, `/start`, or a bare
-    /// URL.
+    /// Routes a plain-text message: `/add`, `/feed`, `/status`, `/start`, or
+    /// a bare URL.
     pub async fn on_message(&self, user_id: i64, text: &str) -> BotResponse {
         if !self.is_allowed(user_id) {
             return BotResponse::Ignore;
@@ -111,6 +104,7 @@ impl BotCore {
             "start" | "help" => help(),
             "add" | "download" => self.add(args).await,
             "status" | "list" => self.status().await,
+            "feed" => self.feed(user_id).await,
             _ if head.starts_with('/') => BotResponse::Send {
                 text: format!(
                     "🤷 Unknown command <code>{}</code> — try /help.",
@@ -178,6 +172,24 @@ impl BotCore {
         let snapshot = self.manager.status_snapshot().await;
         BotResponse::Send {
             text: ui::status_text(&snapshot),
+            keyboard: None,
+        }
+    }
+
+    /// The `/feed` reply: the caller's personal RSS URL (or the disabled notice).
+    async fn feed(&self, user_id: i64) -> BotResponse {
+        let text = match self.rss.as_ref() {
+            None => ui::FEED_DISABLED.to_owned(),
+            Some(cfg) => match crate::rss::auth::feed_url(cfg, user_id) {
+                Ok(url) => ui::feed_text(&url),
+                Err(err) => format!(
+                    "⚠️ {}",
+                    ui::truncate_escaped(&err.to_string(), ERROR_SENTENCE_LIMIT)
+                ),
+            },
+        };
+        BotResponse::Send {
+            text,
             keyboard: None,
         }
     }
@@ -275,7 +287,7 @@ impl BotCore {
 
 fn help() -> BotResponse {
     BotResponse::Send {
-        text: HELP.to_owned(),
+        text: ui::HELP.to_owned(),
         keyboard: None,
     }
 }
