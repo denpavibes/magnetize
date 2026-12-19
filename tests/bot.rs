@@ -196,6 +196,8 @@ async fn feed_disabled_unauthorized_and_non_alias_routing() {
         feed_core(&h).on_message(999, "/feed").await,
         BotResponse::Ignore
     );
+    // Unauthorized senders drop silently even when the feed is disabled.
+    assert_eq!(bot.on_message(999, "/feed").await, BotResponse::Ignore);
 }
 
 fn url(name: &str) -> String {

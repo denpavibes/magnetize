@@ -1470,20 +1470,46 @@ async fn short_read_resumes_from_the_flushed_part_file() {
         .expect("short read resumed to completion");
     assert_eq!(dest, box_.downloads().join("truncated.bin"));
     assert_eq!(std::fs::read(&dest).expect("final file"), payload);
+    // The retry resumed from exactly the flushed 4-byte `.part` offset.
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected 2 attempts, got {}",
+        requests.len()
+    );
+    assert_eq!(
+        requests[1]
+            .headers
+            .get("range")
+            .and_then(|raw| raw.to_str().ok()),
+        Some("bytes=4-"),
+        "retry must request the remainder from the flushed offset"
+    );
 }
 
 #[tokio::test]
 async fn exhausted_short_reads_fail_without_finalizing_a_truncated_file() {
     let server = MockServer::start().await;
-    // Every attempt answers the same clean-EOF 0-3/10 window: the retry
-    // budget is consumed without ever completing the resource.
+    // Every attempt answers a 1-byte window starting exactly where the
+    // `.part` ends, so `range_start == Some(offset)` holds on all
+    // `1 + retry_attempts` requests and the budget is consumed by genuine
+    // "short read" retries rather than Content-Range restart mismatches.
     Mock::given(method("GET"))
         .and(path("/short.bin"))
-        .respond_with(
+        .respond_with(|req: &Request| {
+            let start: u64 = req
+                .headers
+                .get("range")
+                .and_then(|raw| raw.to_str().ok())
+                .and_then(|raw| raw.strip_prefix("bytes="))
+                .and_then(|raw| raw.split('-').next())
+                .and_then(|raw| raw.parse().ok())
+                .unwrap_or(0);
             ResponseTemplate::new(206)
-                .insert_header("content-range", "bytes 0-3/10")
-                .set_body_bytes(b"abcd".to_vec()),
-        )
+                .insert_header("content-range", format!("bytes {start}-{start}/10"))
+                .set_body_bytes(vec![b'x'])
+        })
         .mount(&server)
         .await;
 
@@ -1493,7 +1519,16 @@ async fn exhausted_short_reads_fail_without_finalizing_a_truncated_file() {
         .await
         .expect_err("exhausted short reads are fatal");
     assert!(matches!(err, MagnetizeError::Http(_)), "got {err:?}");
-    // The 4-byte window was never finalized as the whole file.
+    assert!(err.to_string().contains("short read"), "got {err:?}");
+    // 1 initial attempt + `retry_attempts = 3` retries, all short reads.
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests.len(),
+        4,
+        "expected 4 attempts, got {}",
+        requests.len()
+    );
+    // The 1-byte-per-attempt window was never finalized as the whole file.
     assert!(
         !box_.downloads().join("short.bin").exists(),
         "a truncated short read must not be finalized"

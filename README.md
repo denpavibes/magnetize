@@ -85,7 +85,7 @@ Key points:
 - `public_ip` is optional; when omitted it is auto-detected at startup.
 - `[rss]` is optional: uncomment it to enable the authenticated RSS feed
   server (see the RSS feed section below).
-- Both secrets are redacted in `Debug` output and logs.
+- All secrets are redacted in `Debug` output and logs.
 
 ## Deployment — Docker Compose
 
