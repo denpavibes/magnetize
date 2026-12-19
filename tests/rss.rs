@@ -129,6 +129,10 @@ fn verify_token_rejects_malformed_and_foreign_tokens() {
     let zero_64 = "0".repeat(64);
     let sixty_five = own.clone() + "0";
     let short = own[..63].to_owned();
+    // 64 *bytes* of multi-byte UTF-8 whose char boundaries cross even
+    // offsets: a byte-indexed `&str` slice into these would panic.
+    let multibyte_even = format!("€{}", "a".repeat(61)); // € = 3 bytes
+    let multibyte_odd = format!("aé{}", "a".repeat(61)); // é = 2 bytes
     let cases = [
         "",
         "0",
@@ -139,6 +143,8 @@ fn verify_token_rejects_malformed_and_foreign_tokens() {
         foreign_user.as_str(),   // valid token, unlisted user
         foreign_secret.as_str(), // valid token, wrong secret
         zero_64.as_str(),        // typical attacker guess
+        multibyte_even.as_str(), // 64 bytes, panicking str slice
+        multibyte_odd.as_str(),  // 64 bytes, odd boundary offset
     ];
     for candidate in cases {
         assert!(
@@ -233,6 +239,11 @@ fn render_feed_truncates_to_max_items() {
         .collect();
     let feed = xml::render_feed("https://rss.example.com", &jobs, 3);
     assert_eq!(feed.matches("<item>").count(), 3);
+    // Newest-first truncation keeps the three most recent jobs only.
+    assert!(feed.contains("<title>job-9</title>"));
+    assert!(feed.contains("<title>job-8</title>"));
+    assert!(feed.contains("<title>job-7</title>"));
+    assert!(!feed.contains("<title>job-6</title>"));
 }
 
 #[test]
@@ -375,6 +386,8 @@ async fn bad_token_is_byte_identical_404_to_unknown_route() {
     let bad = auth::derive_token(SECRET, 42).expect("derivation"); // well-formed, unlisted
     let bad_resp = reqwest::get(srv.url(&bad)).await.expect("request");
     assert_eq!(bad_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    // Header-identical check must run before `text()` consumes the response.
+    let bad_content_type = bad_resp.headers().get("content-type").cloned();
     let bad_body = bad_resp.text().await.expect("body");
     assert!(bad_body.is_empty(), "no auth hints leak in the 404 body");
 
@@ -382,18 +395,42 @@ async fn bad_token_is_byte_identical_404_to_unknown_route() {
         .await
         .expect("request");
     assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+    let unknown_content_type = unknown.headers().get("content-type").cloned();
     let unknown_body = unknown.text().await.expect("body");
     assert_eq!(bad_body, unknown_body, "404s are byte-identical");
+    // And header-identical: neither carries an injected content-type.
+    assert!(
+        bad_content_type.is_none(),
+        "bad-token 404 must not inject a content-type"
+    );
+    assert!(
+        unknown_content_type.is_none(),
+        "unknown-route 404 must not inject a content-type"
+    );
+    assert_eq!(bad_content_type, unknown_content_type);
 
     // Malformed tokens (uppercase, short) 404 the same way.
     let upper = bad.to_uppercase();
     let upper_resp = reqwest::get(srv.url(&upper)).await.expect("request");
     assert_eq!(upper_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // A percent-encoded 64-byte multi-byte token must 404 cleanly (no
+    // handler panic from byte-indexed str slicing).
+    let multibyte = format!("%E2%82%AC{}", "a".repeat(61)); // 3 + 61 bytes
+    let mb_resp = reqwest::get(format!("{}/feed/{multibyte}", srv.base))
+        .await
+        .expect("request");
+    assert_eq!(mb_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let mb_body = mb_resp.text().await.expect("body");
+    assert!(
+        mb_body.is_empty(),
+        "multi-byte token 404s with an empty body"
+    );
     srv.stop().await;
 }
 
 #[tokio::test]
-async fn unauthenticated_feed_lists_nothing_without_seeded_jobs() {
+async fn valid_token_serves_empty_channel_when_no_seeded_jobs() {
     // A router over a manager with an empty table still answers 200 with an
     // empty channel for a valid token — the feed renders live state.
     let harness = Harness::build(vec![], 1);

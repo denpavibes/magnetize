@@ -67,7 +67,7 @@ pub async fn serve(listener: TcpListener, app: Router, shutdown: CancellationTok
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
-        .map_err(|err| MagnetizeError::Config(format!("rss server failed: {err}")))
+        .map_err(|err| MagnetizeError::Http(format!("rss server failed: {err}")))
 }
 
 /// Serves a single feed request: 404 (empty body) on a bad token, otherwise
@@ -88,13 +88,16 @@ async fn serve_feed(state: &AppState, token: &str) -> Response {
         HeaderValue::from_static("no-store"),
     );
     headers.insert(
-        "x-content-type-options",
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
     (StatusCode::OK, headers, body).into_response()
 }
 
-/// The 404 answer for unknown or unauthenticated feed paths.
+/// The 404 answer for unknown or unauthenticated feed paths. A bare
+/// `StatusCode` (no body part) keeps the response header-identical to the
+/// router's unknown-route 404 — `(status, "").into_response()` would inject
+/// a `content-type: text/plain; charset=utf-8` header the router omits.
 fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, "").into_response()
+    StatusCode::NOT_FOUND.into_response()
 }

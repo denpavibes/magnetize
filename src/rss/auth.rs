@@ -72,10 +72,13 @@ fn decode_token(candidate: &str) -> std::result::Result<[u8; TOKEN_HEX_LEN / 2],
         return Err(());
     }
     let mut out = [0_u8; TOKEN_HEX_LEN / 2];
-    for (index, slot) in out.iter_mut().enumerate() {
-        let pair = &candidate[index * 2..index * 2 + 2];
-        let high = hex_value(pair.as_bytes()[0])?;
-        let low = hex_value(pair.as_bytes()[1])?;
+    // Byte-slice iteration (never `&str` indexing): untrusted candidates may
+    // be 64 *bytes* of multi-byte UTF-8 whose char boundaries cross even
+    // offsets, which would panic a `&str` slice. Non-ASCII bytes fail the
+    // hex check below.
+    for (pair, slot) in candidate.as_bytes().chunks_exact(2).zip(out.iter_mut()) {
+        let high = hex_value(pair[0])?;
+        let low = hex_value(pair[1])?;
         *slot = high << 4 | low;
     }
     Ok(out)
