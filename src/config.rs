@@ -8,6 +8,10 @@ use url::Url;
 
 use crate::error::{MagnetizeError, Result};
 
+pub mod rss;
+
+pub use rss::RssConfig;
+
 const REDACTED: &str = "[REDACTED]";
 
 fn default_torrents_dir() -> PathBuf {
@@ -84,6 +88,9 @@ pub struct Config {
     pub transmission: TransmissionConfig,
     #[serde(default = "default_download")]
     pub download: DownloadConfig,
+    /// Optional RSS 2.0 feed server settings; `None` disables the server.
+    #[serde(default)]
+    pub rss: Option<RssConfig>,
 }
 
 /// Telegram bot credentials and the zero-trust user whitelist.
@@ -221,6 +228,9 @@ impl Config {
             if value.as_os_str().is_empty() {
                 return Err(MagnetizeError::Config(format!("{name} must not be empty")));
             }
+        }
+        if let Some(rss) = &self.rss {
+            rss.validate()?;
         }
         Ok(())
     }

@@ -44,6 +44,41 @@ rpc_url = "http://transmission:9091/transmission/rpc"
 username = "admin"
 password = "s3cret"
 "#;
+/// A config whose only distinguishing feature is the optional `[rss]`
+/// section, spelled out completely.
+const RSS_TOML: &str = r#"
+[telegram]
+bot_token = "123456:ABCDEF"
+allowed_user_ids = [123456789]
+
+[transmission]
+rpc_url = "http://transmission:9091/transmission/rpc"
+username = "admin"
+password = "s3cret"
+
+[rss]
+bind_addr = "127.0.0.1:9090"
+public_url = "https://rss.example.com/magnetize"
+secret = "feed-secret-0123456789abcdef0123456789abcdef0123456789abcdef"
+max_items = 25
+"#;
+
+/// `[rss]` with only the two required fields; `bind_addr` and `max_items`
+/// must fall back to their defaults.
+const RSS_MINIMAL_TOML: &str = r#"
+[telegram]
+bot_token = "123456:ABCDEF"
+allowed_user_ids = [123456789]
+
+[transmission]
+rpc_url = "http://transmission:9091/transmission/rpc"
+username = "admin"
+password = "s3cret"
+
+[rss]
+public_url = "https://rss.example.com"
+secret = "feed-secret-0123456789abcdef0123456789abcdef0123456789abcdef"
+"#;
 
 #[test]
 fn parses_full_config() {
@@ -226,4 +261,92 @@ fn shipped_example_config_parses_and_validates() {
     assert_eq!(cfg.download.max_concurrent, 2);
     assert_eq!(cfg.download.min_free_space_mb, 2048);
     assert_eq!(cfg.download.retry_attempts, 3);
+    assert!(cfg.rss.is_none(), "example config ships without [rss]");
+}
+
+#[test]
+fn rss_section_parses_explicit_values() {
+    let cfg = Config::from_str(RSS_TOML).expect("valid config with [rss]");
+    let rss = cfg.rss.as_ref().expect("rss section present");
+    assert_eq!(rss.bind_addr, "127.0.0.1:9090");
+    assert_eq!(rss.public_url, "https://rss.example.com/magnetize");
+    assert_eq!(
+        rss.secret,
+        "feed-secret-0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(rss.max_items, 25);
+}
+
+#[test]
+fn rss_defaults_apply_when_fields_omitted() {
+    let cfg = Config::from_str(RSS_MINIMAL_TOML).expect("valid minimal [rss]");
+    let rss = cfg.rss.as_ref().expect("rss section present");
+    assert_eq!(rss.bind_addr, "127.0.0.1:8080");
+    assert_eq!(rss.max_items, 50);
+    assert_eq!(rss.public_url, "https://rss.example.com");
+}
+
+#[test]
+fn rss_absent_when_section_omitted() {
+    for raw in [MINIMAL_TOML, FULL_TOML] {
+        let cfg = Config::from_str(raw).expect("config without [rss]");
+        assert!(cfg.rss.is_none());
+    }
+}
+
+#[test]
+fn rss_validation_failures_return_config_error() {
+    let secret_line = "secret = \"feed-secret-0123456789abcdef0123456789abcdef0123456789abcdef\"";
+    let url_line = "public_url = \"https://rss.example.com/magnetize\"";
+    let cases = [
+        (
+            "bind_addr = \"127.0.0.1:9090\"",
+            "bind_addr = \"localhost:9090\"",
+            "bind_addr",
+        ),
+        (url_line, "public_url = \"not a url\"", "public_url"),
+        (url_line, "public_url = \"ftp://rss.example.com\"", "scheme"),
+        (
+            url_line,
+            "public_url = \"https://rss.example.com/?a=1\"",
+            "query",
+        ),
+        (
+            url_line,
+            "public_url = \"https://rss.example.com/#frag\"",
+            "fragment",
+        ),
+        (secret_line, "secret = \"too-short\"", "at least 32"),
+        (
+            secret_line,
+            "secret = \"  feed-secret-0123456789abcdef0123456789abcdef0123456789abcdef  \"",
+            "whitespace",
+        ),
+        ("max_items = 25", "max_items = 0", "max_items"),
+        ("max_items = 25", "max_items = 501", "max_items"),
+    ];
+    for (from, to, needle) in cases {
+        let raw = RSS_TOML.replace(from, to);
+        match Config::from_str(&raw) {
+            Err(MagnetizeError::Config(msg)) => {
+                assert!(
+                    msg.contains(needle),
+                    "expected '{needle}' in '{msg}' for {from} -> {to}"
+                );
+            }
+            other => panic!("expected Config error for {from:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn rss_debug_output_redacts_secret() {
+    let cfg = Config::from_str(RSS_TOML).expect("valid config with [rss]");
+    let formatted = format!("{cfg:?}");
+    assert!(!formatted.contains("feed-secret-0123456789"));
+    assert!(formatted.contains("[REDACTED]"));
+    assert!(
+        formatted.contains("127.0.0.1:9090"),
+        "non-secret fields stay visible"
+    );
 }

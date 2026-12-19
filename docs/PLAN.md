@@ -106,9 +106,11 @@ retry_attempts = 5
 
 ## Active / Upcoming Phases (`v0.2.0` — Authenticated RSS 2.0 Feed)
 
-### Phase 11 — RSS Config, HMAC Token Auth, XML Renderer & HTTP Server `[NEXT]`
+### Phase 11 — RSS Config, HMAC Token Auth, XML Renderer & HTTP Server `[DONE]`
 
 **Goal:** Implement the opt-in `[rss]` configuration, constant-time HMAC-SHA256 token auth derived from `[rss] secret` + `allowed_user_ids`, pure-Rust RSS 2.0 magnet feed renderer, and `axum` 0.8 HTTP server without touching Telegram commands, `src/main.rs`, or `state.json`.
+
+- Added `axum 0.8` (http1+tokio only), `hmac 0.13`, `sha2 0.11`, `hex 0.4` — zero OpenSSL/native-tls. New `RssConfig` lives in `src/config/rss.rs` (re-exported from `src/config.rs`) with bind-address/`public_url`/secret-length validation and `[REDACTED]`-secret `Debug`. `src/rss/` gained `auth.rs` (domain-separated `magnetize:rss:v1:{user_id}` HMAC tokens verified constant-time across all allowed users), `xml.rs` (dependency-free RSS 2.0 renderer escaping all five XML entities), and `server.rs` (axum 0.8 `/feed/{token}` route, strict headers, upfront `bind`, `CancellationToken`-driven graceful `serve`). Covered by 5 new `tests/config.rs` cases and 15 `tests/rss.rs` cases including a known HMAC vector, loopback server tests, and byte-identical 404 indistinguishability. `just check` green at 91.69% lines.
 
 1. **Dependencies (`Cargo.toml` — zero OpenSSL / `native-tls`):**
    - Add `axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }`, `hmac = "0.13"`, and `sha2 = "0.11"` (MIT/Apache-2.0, pure Rust). Keep `Cargo.toml` version at `0.1.3` until Phase 12.
@@ -136,7 +138,7 @@ retry_attempts = 5
    - Provide `bind(addr)` + `serve(listener, router, shutdown_token)` for clean startup error detection and `CancellationToken`-driven graceful shutdown.
 6. **Tests:** Comprehensive unit + live-loopback integration tests in `tests/config.rs` and `tests/rss.rs`.
 
-### Phase 12 — `/feed` Bot Command, Server Wiring, Deployment Docs & `v0.2.0` `[PLANNED]`
+### Phase 12 — `/feed` Bot Command, Server Wiring, Deployment Docs & `v0.2.0` `[NEXT]`
 
 **Goal:** Expose `/feed` in Telegram, wire the optional RSS server into `src/main.rs` alongside the bot with graceful shutdown, document safe SSH-tunnel / Nginx / Docker deployment, and release `v0.2.0`.
 

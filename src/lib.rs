@@ -4,6 +4,7 @@ pub mod domain;
 pub mod downloader;
 pub mod error;
 pub mod manager;
+pub mod rss;
 pub mod state;
 pub mod torrent;
 pub mod traits;
