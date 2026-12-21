@@ -38,7 +38,7 @@ const IP_TIMEOUT: Duration = Duration::from_secs(5);
 const RSS_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
-#[command(name = "magnetize", about = "VPS-to-BitTorrent Telegram bot")]
+#[command(name = "magnetize", about = "VPS-to-BitTorrent Telegram bot", version)]
 struct Cli {
     /// Path to magnetize TOML configuration file.
     #[arg(
@@ -48,16 +48,35 @@ struct Cli {
         default_value = "/etc/magnetize/magnetize.toml"
     )]
     config: std::path::PathBuf,
+    /// Generate a 256-bit hex secret for [rss] and exit.
+    #[arg(long, help = "Generate a 256-bit hex secret for [rss] and exit")]
+    generate_secret: bool,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Parsed before tracing is initialized (and before any config file is
+    // read): `--generate-secret` only needs the OS CSPRNG.
+    let cli = Cli::parse();
+    if cli.generate_secret {
+        return match magnetize::rss::auth::generate_secret() {
+            Ok(secret) => {
+                println!("{secret}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("secret generation failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    let cli = Cli::parse();
-    match run(&cli.config).await {
+    let started_at = std::time::Instant::now();
+    match run(&cli.config, started_at).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!(%err, "magnetize exited with an error");
@@ -66,7 +85,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(config_path: &std::path::Path) -> Result<()> {
+async fn run(config_path: &std::path::Path, started_at: std::time::Instant) -> Result<()> {
     let config = Config::load(config_path)?;
     tracing::info!(config = %config_path.display(), "loaded configuration");
 
@@ -132,6 +151,7 @@ async fn run(config_path: &std::path::Path) -> Result<()> {
         manager.clone(),
         config.telegram.allowed_user_ids.clone(),
         config.rss.clone(),
+        started_at,
     ));
     run_dispatcher(bot, core).await;
     if let Some(handle) = rss_handle {

@@ -107,46 +107,12 @@ retry_attempts = 5
 ### Phase 12 — `/feed` Bot Command, Server Wiring, Short-Read Hardening & `v0.2.0` `[DONE]`
 - Added Telegram `/feed` command with HTML-escaped per-user URL, wired concurrent RSS server startup/shutdown into `src/main.rs` with unspecified-bind warning, added clean-EOF short-read guard in `src/downloader/fetch.rs`, and documented SSH-tunnel / Nginx / Docker deployment. Released as `v0.2.0`.
 
+### Phase 13 — Version Reporting (`/version` + `/help` Banner) & `--generate-secret` CLI (`v0.2.1`) `[DONE]`
+- Added a pure-Rust `build.rs` (UTC `MAGNETIZE_BUILD_DATE` from `SOURCE_DATE_EPOCH` or the system clock via Howard Hinnant's civil-from-days, zero build-dependencies) plus `src/build_info.rs` exposing `VERSION`, `BUILD_DATE`, and `format_uptime`, and a `getrandom`-backed `generate_secret()` in `src/rss/auth.rs`.
+- Enabled `--version` and a `--generate-secret` CLI flag handled before tracing init and any config load; added a whitelist-guarded `/version` command (version banner, build stamp, uptime, RSS status) rendered by `ui::version_text`, headed the `/help` banner with `🧲 magnetize v{VERSION}`, extracted command handlers into `src/bot/commands.rs`, extended the Dockerfile stub-cache purge and build-time guard, and documented both in the README and example config. Released as `v0.2.1`.
+
 ---
 
 ## Active / Upcoming Phase
 
-### Phase 13 — Version Reporting (`/version` + `/help` Banner) & `--generate-secret` CLI (`v0.2.1`) `[NEXT]`
-
-**Goal:** Surface running version and runtime metadata in Telegram and the CLI, and provide a built-in CSPRNG `--generate-secret` flag so users can bootstrap `[rss] secret` without external tools.
-
-1. **Build Metadata & Uptime Formatting (`build.rs`, `src/build_info.rs`, `src/lib.rs`):**
-   - Add a pure-Rust `build.rs` (zero build-dependencies, zero subprocesses) that formats the build timestamp in UTC (`YYYY-MM-DD HH:MM:SS UTC`, honoring `SOURCE_DATE_EPOCH` if set, otherwise `SystemTime::now()`) and emits `cargo:rustc-env=MAGNETIZE_BUILD_DATE=...` plus `cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH`, `cargo:rerun-if-changed=Cargo.toml`, and `cargo:rerun-if-changed=build.rs`.
-   - Create `src/build_info.rs` (exported via `pub mod build_info;` in `src/lib.rs`) exposing:
-     - `pub const VERSION: &str = env!("CARGO_PKG_VERSION");`
-     - `pub const BUILD_DATE: &str = env!("MAGNETIZE_BUILD_DATE");`
-     - `pub fn format_uptime(elapsed: std::time::Duration) -> String` (compact human-readable uptime: e.g., `0s`, `45s`, `12m 5s`, `3h 14m`, `2d 5h 10m`).
-
-2. **CSPRNG Secret Generator (`Cargo.toml`, `src/rss/auth.rs`):**
-   - Add `getrandom` (pure Rust, matching the major version already in `Cargo.lock` where possible, zero OpenSSL/native-tls) to `Cargo.toml`.
-   - Add `pub fn generate_secret() -> Result<String>` in `src/rss/auth.rs` drawing 32 random bytes (256 bits of entropy) from the OS CSPRNG and encoding them as 64 lowercase hex characters (always satisfying `RssConfig` secret validation).
-
-3. **CLI `--generate-secret` & `--version` (`src/main.rs`, `Dockerfile`):**
-   - Ensure `clap` enables `#[command(version)]` so `magnetize --version` prints the package version.
-   - Add `--generate-secret` flag to the CLI parser (`src/main.rs`). When passed:
-     - Execute BEFORE initializing `tracing_subscriber` and WITHOUT reading `/etc/magnetize/magnetize.toml`.
-     - Print ONLY the 64-char lowercase hex secret followed by `\n` to `stdout` and exit `0`.
-   - Capture `let started_at = std::time::Instant::now();` on daemon startup and pass it into `BotCore`.
-   - Update `Dockerfile`: `COPY build.rs ./` alongside `src/`, purge `target/release/build/magnetize*` with the stub artifacts before the final build, and verify `--config`, `--generate-secret`, and `--version` in the build-time guard.
-
-4. **Telegram Version Display & `/version` Command (`src/bot/mod.rs`, `src/bot/commands.rs`, `src/bot/ui.rs`):**
-   - Note: `src/bot/mod.rs` is at 297 LOC — extract command helpers into a small `src/bot/commands.rs` submodule so every `src/` file remains strictly `< 300 LOC`.
-   - Update the `/help` (and `/start`) banner from `🧲 magnetize` to `🧲 magnetize v{VERSION}` (e.g., `<b>🧲 magnetize v0.2.1</b>`) and list `/version` in the command list.
-   - Add `/version` (and `/version@<botname>` matching `/feed`/`/status`/`/help`), strictly behind the `allowed_user_ids` whitelist guard (`BotResponse::Ignore` for unauthorized senders).
-   - Render `/version` via a pure `pub fn version_text(uptime: Duration, rss_enabled: bool) -> String` helper in `src/bot/ui.rs` showing version (`v{VERSION}`), UTC build date, monotonic uptime, and RSS feed status (`enabled` / `disabled`, never leaking secret or URL).
-
-5. **Docs & Release Bump (`Cargo.toml`, `Cargo.lock`, `config/magnetize.example.toml`, `README.md`):**
-   - Bump `package.version` from `"0.2.0"` to `"0.2.1"` and update `Cargo.lock`.
-   - Update `config/magnetize.example.toml` and `README.md` to document `magnetize --generate-secret` (including `docker compose run --rm magnetize --generate-secret`) and `/version`.
-
-6. **Acceptance & Tests:**
-   - `tests/bot_ui.rs`: verify `help_text` renders `🧲 magnetize v0.2.1` and lists `/version`; verify `version_text` and `format_uptime` across seconds/minutes/hours/days boundaries and RSS enabled/disabled states.
-   - `tests/bot.rs`: verify authorized `/version` returns version, build date, uptime, and RSS status; verify unauthorized `/version` returns `BotResponse::Ignore`.
-   - `tests/rss.rs`: verify `generate_secret()` produces 64 lowercase hex chars, distinct outputs on consecutive calls, and passes `RssConfig` validation.
-   - `tests/cli.rs`: invoke `env!("CARGO_BIN_EXE_magnetize")` with `--generate-secret` (no config file required, exit `0`, single 64-hex line on `stdout`, empty `stderr`, two runs differ) and `--version` (contains `0.2.1`).
-   - Gates: `just check` green (`>= 85%` line coverage), release `--help`/`--version` guard, live daemon smoke test with zero orphan daemons, `cargo tree` free of `openssl-sys`/`native-tls`, and all `src/` files strictly `< 300 LOC`.
+*No phase scheduled yet — the next milestone will be added here.*

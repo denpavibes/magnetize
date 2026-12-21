@@ -5,11 +5,15 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use common::{Harness, Outcome, ScriptedBuilder, ScriptedDownloader, record, wait_phase};
 use magnetize::{
     bot::{BotCore, BotResponse, CallbackAction, job_keyboard},
+    build_info::{BUILD_DATE, VERSION},
     config::RssConfig,
     domain::{DiskSpace, JobId, JobPhase, JobRecord},
     rss::auth::feed_url,
@@ -41,7 +45,7 @@ fn labels(keyboard: &magnetize::bot::InlineKeyboard) -> Vec<String> {
 }
 
 fn core(harness: &Harness) -> BotCore {
-    BotCore::new(harness.manager.clone(), vec![OWNER], None)
+    BotCore::new(harness.manager.clone(), vec![OWNER], None, Instant::now())
 }
 
 /// Second whitelisted user for the `/feed` per-user URL test.
@@ -64,6 +68,7 @@ fn feed_core(harness: &Harness) -> BotCore {
         harness.manager.clone(),
         vec![OWNER, OTHER],
         Some(feed_cfg()),
+        Instant::now(),
     )
 }
 
@@ -121,7 +126,13 @@ async fn start_help_and_empty_input_render_the_same_help() {
     assert!(text.contains("/add"));
     assert!(text.contains("/status"));
     assert!(text.contains("/feed"));
+    assert!(text.contains("/version"));
     assert!(text.contains("magnetize"));
+    // The overview is headed by the version banner.
+    assert!(
+        text.starts_with(&format!("🧲 <b>magnetize v{VERSION}</b>")),
+        "{text}"
+    );
     assert!(keyboard.is_none());
 }
 
@@ -170,6 +181,61 @@ async fn feed_returns_the_personal_url_for_each_allowed_user() {
         "missing {other} in {text}"
     );
     assert_ne!(expected, other);
+}
+
+#[tokio::test]
+async fn version_reports_metadata_and_rss_status_without_leaks() {
+    let h = Harness::build(vec![], 1);
+    // Without an `[rss]` section the feed status reads `disabled`.
+    let bot = core(&h);
+    let disabled = bot.on_message(OWNER, "/version").await;
+    // The @botname suffix form is accepted like every other command.
+    assert_eq!(
+        bot.on_message(OWNER, "/version@magnetize_bot").await,
+        disabled
+    );
+    assert_eq!(bot.on_message(OWNER, "/version extra args").await, disabled);
+    let BotResponse::Send { text, keyboard } = disabled else {
+        panic!("expected Send, got {disabled:?}");
+    };
+    assert!(keyboard.is_none());
+    assert!(
+        text.starts_with(&format!("🧲 <b>magnetize v{VERSION}</b>")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("Built: <code>{BUILD_DATE}</code>")),
+        "{text}"
+    );
+    assert!(text.contains("Uptime: <code>"), "{text}");
+    assert!(text.contains("RSS feed: <code>disabled</code>"), "{text}");
+
+    // With the feed enabled the status flips, yet neither the `[rss]` secret
+    // nor a personal feed URL ever leaks into the reply.
+    let bot = feed_core(&h);
+    let cfg = feed_cfg();
+    let enabled = bot.on_message(OWNER, "/version").await;
+    let BotResponse::Send { text, .. } = enabled else {
+        panic!("expected Send, got {enabled:?}");
+    };
+    assert!(text.contains("RSS feed: <code>enabled</code>"), "{text}");
+    assert!(!text.contains(&cfg.secret), "{text}");
+    assert!(!text.contains("feed/"), "{text}");
+}
+
+#[tokio::test]
+async fn version_from_unauthorized_sender_is_ignored() {
+    let h = Harness::build(vec![], 1);
+    assert_eq!(
+        core(&h).on_message(999, "/version").await,
+        BotResponse::Ignore
+    );
+    assert_eq!(
+        feed_core(&h)
+            .on_message(999, "/version@magnetize_bot")
+            .await,
+        BotResponse::Ignore
+    );
 }
 
 #[tokio::test]

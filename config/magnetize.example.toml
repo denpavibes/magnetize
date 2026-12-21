@@ -47,7 +47,7 @@ retry_attempts = 3
 # ---------------------------------------------------------------------------
 # Optional: authenticated RSS 2.0 feed for torrent clients (e.g. qBittorrent
 # auto-download). Comment the section out — or omit it entirely — to disable
-# the HTTP feed server. Generate the secret with: openssl rand -hex 32
+# the HTTP feed server. Generate the secret with: magnetize --generate-secret
 #
 # SECURITY — the feed speaks plain HTTP and each user's auth token lives in
 # the URL path, so anyone who observes a request learns the token. Keep it

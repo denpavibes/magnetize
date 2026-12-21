@@ -3,15 +3,17 @@
 //! status summaries, and notification text — all driven through the public
 //! module API with no network involved.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use chrono::Utc;
 use magnetize::{
     bot::ui::{
         BAR_WIDTH, FEED_DISABLED, MESSAGE_LIMIT, NOTIFY_NAME_LIMIT, cancel_done_text,
-        cancel_prompt_text, escape_html, feed_text, human_bytes, job_card, percentage,
+        cancel_prompt_text, escape_html, feed_text, help_text, human_bytes, job_card, percentage,
         progress_bar, queued_text, started_text, status_text, truncate, truncate_escaped,
+        version_text,
     },
+    build_info::{BUILD_DATE, VERSION, format_uptime},
     domain::{DiskSpace, DownloadProgress, JobPhase, JobRecord, TorrentStatus, TransmissionState},
     manager::StatusSnapshot,
 };
@@ -605,4 +607,59 @@ fn feed_disabled_notice_points_at_the_rss_config_section() {
     // The four raw `<` (and `>`) are the header's two tags and the code's.
     assert_eq!(FEED_DISABLED.matches('<').count(), 4);
     assert_eq!(FEED_DISABLED.matches('>').count(), 4);
+}
+
+#[test]
+fn help_text_heads_the_version_banner_and_lists_version() {
+    let text = help_text();
+    assert!(
+        text.starts_with(&format!("🧲 <b>magnetize v{VERSION}</b>")),
+        "{text}"
+    );
+    assert!(text.contains("/version"), "{text}");
+    assert!(text.contains("/feed"), "{text}");
+    assert!(text.contains("/status"), "{text}");
+    // Only the header's `<b>` pair and `<code>`-free body stay balanced.
+    assert_eq!(text.matches('<').count(), text.matches('>').count());
+}
+
+#[test]
+fn format_uptime_covers_the_seconds_to_days_tiers() {
+    assert_eq!(format_uptime(Duration::ZERO), "0s");
+    assert_eq!(format_uptime(Duration::from_secs(45)), "45s");
+    assert_eq!(format_uptime(Duration::from_secs(60)), "1m 0s");
+    assert_eq!(format_uptime(Duration::from_secs(725)), "12m 5s");
+    assert_eq!(format_uptime(Duration::from_secs(11_640)), "3h 14m");
+    assert_eq!(format_uptime(Duration::from_secs(191_400)), "2d 5h 10m");
+}
+
+#[test]
+fn version_text_renders_metadata_without_secrets() {
+    let enabled = version_text(Duration::from_secs(191_400), true);
+    assert!(
+        enabled.starts_with(&format!("🧲 <b>magnetize v{VERSION}</b>")),
+        "{enabled}"
+    );
+    assert!(
+        enabled.contains(&format!("Built: <code>{BUILD_DATE}</code>")),
+        "{enabled}"
+    );
+    assert!(
+        enabled.contains("Uptime: <code>2d 5h 10m</code>"),
+        "{enabled}"
+    );
+    assert!(
+        enabled.contains("RSS feed: <code>enabled</code>"),
+        "{enabled}"
+    );
+
+    let disabled = version_text(Duration::ZERO, false);
+    assert!(disabled.contains("Uptime: <code>0s</code>"), "{disabled}");
+    assert!(
+        disabled.contains("RSS feed: <code>disabled</code>"),
+        "{disabled}"
+    );
+    // Balanced markup only — never a leaked secret or feed URL.
+    assert_eq!(enabled.matches('<').count(), enabled.matches('>').count());
+    assert!(!enabled.contains("feed/"), "{enabled}");
 }

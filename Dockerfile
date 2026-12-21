@@ -14,31 +14,38 @@ WORKDIR /build
 
 # Dependency cache layer: stub sources plus the pinned manifest let `cargo
 # build` bake every dependency into this layer, so source-only changes
-# below recompile just the `magnetize` crate itself.
-COPY Cargo.toml Cargo.lock ./
+# below recompile just the `magnetize` crate itself. `build.rs` rides along
+# because Cargo treats it as a manifest input.
+COPY Cargo.toml Cargo.lock build.rs ./
 # After the stub build, purge the stub sources *and* every artifact they
-# fingerprinted against (binary, deps, fingerprints) so the real build can
-# never silently reuse the stub binary: preserved build-context mtimes
-# would otherwise let `cargo` consider the cached artifacts fresh.
+# fingerprinted against (binary, build-script output, deps, fingerprints) so
+# the real build can never silently reuse the stub binary: preserved
+# build-context mtimes would otherwise let `cargo` consider the cached
+# artifacts fresh.
 RUN mkdir src \
     && printf 'fn main() {}\n' > src/main.rs \
     && touch src/lib.rs \
     && cargo build --release --locked \
     && rm -rf src \
         target/release/magnetize \
+        target/release/build/magnetize* \
         target/release/deps/magnetize* \
         target/release/deps/libmagnetize* \
         target/release/.fingerprint/magnetize* \
         target/release/.fingerprint/libmagnetize*
 
+COPY build.rs ./
 COPY src/ src/
 # Fresh mtimes on the real sources so preserved timestamps can never trick
 # Cargo into skipping the crate's own compilation.
 RUN touch src/lib.rs src/main.rs \
     && cargo build --release --locked
-# Guard: the stub binary prints no help, so a silently reused stub fails
-# the build here instead of shipping a broken image.
-RUN ./target/release/magnetize --help | grep -q -- '--config'
+# Guard: the stub binary prints no help, so a silently reused stub fails the
+# build here instead of shipping a broken image. Also pins the Phase 13 CLI
+# surface: both new flags in `--help` and the stamped version in `--version`.
+RUN ./target/release/magnetize --help | grep -q -- '--config' \
+    && ./target/release/magnetize --help | grep -q -- '--generate-secret' \
+    && ./target/release/magnetize --version | grep -q '0\.2\.1'
 
 FROM debian:bookworm-slim
 

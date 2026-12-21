@@ -21,6 +21,9 @@ const TOKEN_HEX_LEN: usize = 64;
 /// Prefix separating feed tokens from any other HMAC usage of the secret.
 const DOMAIN_PREFIX: &str = "magnetize:rss:v1:";
 
+/// Raw entropy bytes per generated `[rss]` secret (256 bits).
+const SECRET_BYTES: usize = 32;
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// Derives the feed token for `user_id` under `secret`, returned as 64-char
@@ -31,6 +34,17 @@ pub fn derive_token(secret: &str, user_id: i64) -> Result<String> {
         .map_err(|err| MagnetizeError::Http(format!("HMAC-SHA256 init failed: {err}")))?;
     mac.update(message.as_bytes());
     Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Generates a fresh `[rss]` secret for `magnetize --generate-secret`:
+/// 32 bytes from the OS CSPRNG, hex-encoded as 64 lowercase characters —
+/// always satisfying [`RssConfig::validate`]'s length rule.
+pub fn generate_secret() -> Result<String> {
+    let mut bytes = [0_u8; SECRET_BYTES];
+    getrandom::getrandom(&mut bytes).map_err(|err| {
+        MagnetizeError::Config(format!("OS CSPRNG failed to fill the secret: {err}"))
+    })?;
+    Ok(hex::encode(bytes))
 }
 
 /// Builds the personal feed URL for `user_id`, preserving any reverse-proxy

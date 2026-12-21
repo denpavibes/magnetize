@@ -4,6 +4,7 @@
 
 mod callback;
 mod cancel;
+mod commands;
 mod errors;
 mod keyboard;
 mod parser;
@@ -66,14 +67,22 @@ pub struct BotCore {
     allowed_user_ids: HashSet<i64>,
     /// Optional `[rss]` settings; `None` disables the `/feed` reply.
     rss: Option<RssConfig>,
+    /// Daemon start instant, reported as the `/version` uptime.
+    started_at: std::time::Instant,
 }
 
 impl BotCore {
-    pub fn new(manager: JobManager, allowed_user_ids: Vec<i64>, rss: Option<RssConfig>) -> Self {
+    pub fn new(
+        manager: JobManager,
+        allowed_user_ids: Vec<i64>,
+        rss: Option<RssConfig>,
+        started_at: std::time::Instant,
+    ) -> Self {
         Self {
             manager,
             allowed_user_ids: allowed_user_ids.into_iter().collect(),
             rss,
+            started_at,
         }
     }
 
@@ -81,15 +90,15 @@ impl BotCore {
         self.allowed_user_ids.contains(&user_id)
     }
 
-    /// Routes a plain-text message: `/add`, `/feed`, `/status`, `/start`, or
-    /// a bare URL.
+    /// Routes a plain-text message: `/add`, `/feed`, `/status`, `/version`,
+    /// `/start`, or a bare URL.
     pub async fn on_message(&self, user_id: i64, text: &str) -> BotResponse {
         if !self.is_allowed(user_id) {
             return BotResponse::Ignore;
         }
         let text = text.trim();
         if text.is_empty() {
-            return help();
+            return self.help();
         }
         let (head, args) = match text.split_once(char::is_whitespace) {
             Some((head, args)) => (head, args),
@@ -101,10 +110,11 @@ impl BotCore {
             .trim_start_matches('/')
             .to_ascii_lowercase();
         match command.as_str() {
-            "start" | "help" => help(),
+            "start" | "help" => self.help(),
             "add" | "download" => self.add(args).await,
             "status" | "list" => self.status().await,
             "feed" => self.feed(user_id).await,
+            "version" => self.version().await,
             _ if head.starts_with('/') => BotResponse::Send {
                 text: format!(
                     "🤷 Unknown command <code>{}</code> — try /help.",
@@ -142,58 +152,6 @@ impl BotCore {
 }
 
 impl BotCore {
-    async fn add(&self, args: &str) -> BotResponse {
-        match parser::parse_add(args) {
-            Err(err) => BotResponse::Send {
-                text: format!("⚠️ {}", ui::truncate_escaped(&err, ERROR_SENTENCE_LIMIT)),
-                keyboard: None,
-            },
-            Ok(request) => match self
-                .manager
-                .enqueue(request.urls, request.output_name)
-                .await
-            {
-                Ok(job) => BotResponse::Send {
-                    text: ui::queued_text(&job),
-                    keyboard: Some(job_keyboard(&job)),
-                },
-                Err(err) => BotResponse::Send {
-                    text: format!(
-                        "⚠️ {}",
-                        ui::truncate_escaped(&err.to_string(), ERROR_SENTENCE_LIMIT)
-                    ),
-                    keyboard: None,
-                },
-            },
-        }
-    }
-
-    async fn status(&self) -> BotResponse {
-        let snapshot = self.manager.status_snapshot().await;
-        BotResponse::Send {
-            text: ui::status_text(&snapshot),
-            keyboard: None,
-        }
-    }
-
-    /// The `/feed` reply: the caller's personal RSS URL (or the disabled notice).
-    async fn feed(&self, user_id: i64) -> BotResponse {
-        let text = match self.rss.as_ref() {
-            None => ui::FEED_DISABLED.to_owned(),
-            Some(cfg) => match crate::rss::auth::feed_url(cfg, user_id) {
-                Ok(url) => ui::feed_text(&url),
-                Err(err) => format!(
-                    "⚠️ {}",
-                    ui::truncate_escaped(&err.to_string(), ERROR_SENTENCE_LIMIT)
-                ),
-            },
-        };
-        BotResponse::Send {
-            text,
-            keyboard: None,
-        }
-    }
-
     async fn toggle(&self, job_id: JobId, pause: bool) -> BotResponse {
         let result = if pause {
             self.manager.pause(job_id).await
@@ -282,13 +240,6 @@ impl BotCore {
             },
             Err(err) => toast(&err.to_string()),
         }
-    }
-}
-
-fn help() -> BotResponse {
-    BotResponse::Send {
-        text: ui::HELP.to_owned(),
-        keyboard: None,
     }
 }
 

@@ -50,6 +50,7 @@ is testable without network access.
 | Paste a bare (multi-line) URL | Same as `/add` |
 | `/status` (alias `/list`) | Disk space, Transmission status, and all jobs |
 | `/feed` | Your personal authenticated RSS feed URL (requires `[rss]` in the config) |
+| `/version` | Version banner: build date, uptime, and RSS feed status |
 | `/start`, `/help` | Command overview |
 | Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · ❌ cancel · 🗑 delete |
 
@@ -162,8 +163,11 @@ feed URL. Paste it into qBittorrent (Tools → Options → RSS) and newly seeded
 torrents auto-download without anyone touching the bot.
 
 ```bash
-# 1. Generate the shared secret, then configure the section.
-openssl rand -hex 32
+# 1. Generate the shared secret with the built-in CSPRNG, then configure
+#    the section with the printed 64-hex string.
+magnetize --generate-secret
+# Docker Compose alternative:
+# docker compose run --rm magnetize --generate-secret
 # [rss]
 # bind_addr = "127.0.0.1:8080"
 # public_url = "http://127.0.0.1:8080"

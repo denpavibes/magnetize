@@ -92,6 +92,26 @@ fn derive_token_is_deterministic_lowercase_hex64() {
 }
 
 #[test]
+fn generate_secret_yields_unique_lowercase_hex64_secrets() {
+    let first = auth::generate_secret().expect("secret");
+    let second = auth::generate_secret().expect("secret");
+    assert_eq!(first.len(), 64);
+    assert!(
+        first
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+    // Two 256-bit CSPRNG draws must never collide in practice.
+    assert_ne!(first, second);
+    // A generated secret satisfies the `[rss]` validation rules as-is.
+    let cfg = RssConfig {
+        secret: first,
+        ..rss_cfg("https://rss.test")
+    };
+    cfg.validate().expect("generated secret validates");
+}
+
+#[test]
 fn feed_url_preserves_subpath_and_trims_trailing_slash() {
     let token = auth::derive_token(SECRET, 7).expect("derivation");
     let cfg = rss_cfg("https://rss.example.com/magnetize");

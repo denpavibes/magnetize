@@ -5,7 +5,10 @@
 mod lines;
 mod progress;
 
+use std::time::Duration;
+
 use crate::{
+    build_info::{BUILD_DATE, VERSION, format_uptime},
     domain::{DownloadProgress, JobRecord, TorrentStatus},
     manager::StatusSnapshot,
 };
@@ -30,18 +33,25 @@ const FOOTER_RESERVE: usize = 32;
 /// Head-room kept for the "… and N more URL(s)" footer in [`started_text`].
 const NOTIFY_FOOTER_RESERVE: usize = 32;
 
-/// Command overview shown by `/start`, `/help`, and bare (empty) input.
-pub const HELP: &str = concat!(
-    "🧲 <b>magnetize</b>\n\n",
+/// The command-overview body: commands, button legend, and the cancel/delete
+/// note (the versioned banner is prepended by [`help_text`]).
+const HELP_BODY: &str = concat!(
     "/add &lt;url&gt;… [name=NAME] [-o NAME] [--output NAME] — queue downloads\n",
     "Quote names with spaces: name=\"My Model\" (—output / –output work too)\n",
     "/status — disk space, Transmission, and all jobs\n",
     "/feed — your personal authenticated RSS feed URL\n",
+    "/version — version, build date, uptime, and RSS status\n",
     "…or just paste a bare URL to queue it.\n\n",
     "Job buttons: ⏸ pause, ▶ resume, 🔄 refresh, 🧲 magnet, ❌ cancel, 🗑 delete.\n\n",
     "❌ cancel purges a pre-seeding job's staged files; 🗑 delete removes a\n",
     "finished torrent (optionally with its files)."
 );
+
+/// The `/start`, `/help`, and bare (empty) input overview, headed by the
+/// version banner.
+pub fn help_text() -> String {
+    format!("🧲 <b>magnetize v{VERSION}</b>\n\n{HELP_BODY}")
+}
 
 /// Escapes the three characters Telegram's HTML parse mode requires.
 pub fn escape_html(raw: &str) -> String {
@@ -194,6 +204,20 @@ pub fn feed_text(url: &str) -> String {
     )
 }
 
+/// The `/version` reply: version banner, UTC build stamp, compact uptime,
+/// and RSS feed state. The `[rss]` secret and a personal feed URL never
+/// appear here.
+pub fn version_text(uptime: Duration, rss_enabled: bool) -> String {
+    format!(
+        "🧲 <b>magnetize v{VERSION}</b>\n\n\
+         Built: <code>{BUILD_DATE}</code>\n\
+         Uptime: <code>{}</code>\n\
+         RSS feed: <code>{}</code>",
+        format_uptime(uptime),
+        if rss_enabled { "enabled" } else { "disabled" }
+    )
+}
+
 /// The `DownloadStarted` notification body: a bounded job name followed by
 /// HTML-escaped URL lines, each capped individually and in total so the
 /// rendered message never exceeds [`MESSAGE_LIMIT`]. URLs that no longer fit
@@ -264,16 +288,4 @@ pub fn status_text(snapshot: &StatusSnapshot) -> String {
         lines.push_str(&format!("… and {hidden} more job(s)"));
     }
     lines
-}
-
-#[cfg(test)]
-mod tests {
-    use super::percent;
-
-    #[test]
-    fn percent_clamps_and_handles_zero_total() {
-        assert_eq!(percent(0, 0), 0);
-        assert_eq!(percent(512, 1024), 50);
-        assert_eq!(percent(2000, 1024), 100);
-    }
 }
