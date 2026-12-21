@@ -13,7 +13,7 @@ Pure-Rust Telegram bot and background download manager turning large HTTP/Huggin
 
 ### Non-Negotiable Rules
 - **Pure-Rust TLS only:** `rustls-tls` exclusively; `cargo tree | grep -iE 'openssl-sys|native-tls'` must remain empty.
-- **Zero shelling out in `src/`:** External tools (`transmission-show`, `transmission-daemon`) are permitted ONLY in integration tests under `tests/`.
+- **Zero shelling out in `src/`:** External tools (`transmission-show`, `transmission-daemon`) are permitted ONLY in integration tests under `tests/`. `build.rs` must also remain pure Rust (no `git` subprocesses, compatible with `.dockerignore` excluding `.git/`).
 - **Module size cap:** Every `.rs` file under `src/` must stay strictly `< 300 LOC`.
 - **Production safety:** Zero `.unwrap()`, `.expect()`, `panic!`, `#[allow(...)]`, `unsafe`, or unguarded blocking I/O on async tasks in production `src/`.
 - **Lock hygiene:** Never hold `Mutex` or `RwLock` guards across `.await` points.
@@ -57,7 +57,7 @@ retry_attempts = 5
 # # Never expose 0.0.0.0 directly to the public internet without TLS termination.
 # bind_addr = "127.0.0.1:8080"
 # public_url = "[http://127.0.0.1:8080](http://127.0.0.1:8080)" # External base URL returned by /feed (e.g. [https://rss.example.com](https://rss.example.com))
-# secret = "REPLACE_WITH_AT_LEAST_32_RANDOM_CHARS"
+# secret = "REPLACE_WITH_AT_LEAST_32_RANDOM_CHARS" # Generate via: magnetize --generate-secret
 # max_items = 50
 ```
 
@@ -99,64 +99,54 @@ retry_attempts = 5
 
 ### Phase 10 — Interpolated Progress Bar & Live Download Speed (`v0.1.3`) `[DONE]`
 - Extended in-memory `DownloadProgress` with per-file bundle telemetry (`completed_files`, `total_files`, `current_file_bytes`, `current_file_total`) while keeping `JobRecord` and `state.json` schema unchanged.
-- Added transient generation-guarded `live_progress` tracking in `JobManager` (zeroed speed on `Paused`, cleared on `Hashing`/`Seeding`/`Failed`/`delete`).
-- Rendered 10-cell Unicode block bars (`▰`/`▱`), interpolated multi-file progress, active file indicators, and live download speed on cards plus compact single-line `/status` output. Released as `v0.1.3`.
+- Added transient generation-guarded `live_progress` tracking in `JobManager` and rendered 10-cell Unicode block bars (`▰`/`▱`), interpolated multi-file progress, active file indicators, and live download speed. Released as `v0.1.3`.
+
+### Phase 11 — RSS Config, HMAC Token Auth, XML Renderer & HTTP Server `[DONE]`
+- Added optional `[rss]` config (`src/config/rss.rs`), domain-separated HMAC-SHA256 token derivation & constant-time non-short-circuiting verification (`src/rss/auth.rs`), pure-Rust RSS 2.0 magnet XML renderer (`src/rss/xml.rs`), and `axum` 0.8 `GET /feed/{token}` server (`src/rss/server.rs`).
+
+### Phase 12 — `/feed` Bot Command, Server Wiring, Short-Read Hardening & `v0.2.0` `[DONE]`
+- Added Telegram `/feed` command with HTML-escaped per-user URL, wired concurrent RSS server startup/shutdown into `src/main.rs` with unspecified-bind warning, added clean-EOF short-read guard in `src/downloader/fetch.rs`, and documented SSH-tunnel / Nginx / Docker deployment. Released as `v0.2.0`.
 
 ---
 
-## Active / Upcoming Phases (`v0.2.0` — Authenticated RSS 2.0 Feed)
+## Active / Upcoming Phase
 
-### Phase 11 — RSS Config, HMAC Token Auth, XML Renderer & HTTP Server `[DONE]`
+### Phase 13 — Version Reporting (`/version` + `/help` Banner) & `--generate-secret` CLI (`v0.2.1`) `[NEXT]`
 
-**Goal:** Implement the opt-in `[rss]` configuration, constant-time HMAC-SHA256 token auth derived from `[rss] secret` + `allowed_user_ids`, pure-Rust RSS 2.0 magnet feed renderer, and `axum` 0.8 HTTP server without touching Telegram commands, `src/main.rs`, or `state.json`.
+**Goal:** Surface running version and runtime metadata in Telegram and the CLI, and provide a built-in CSPRNG `--generate-secret` flag so users can bootstrap `[rss] secret` without external tools.
 
-- Added `axum 0.8` (http1+tokio only), `hmac 0.13`, and `sha2 0.11` — zero OpenSSL/native-tls. New `RssConfig` lives in `src/config/rss.rs` (re-exported from `src/config.rs`) with bind-address/`public_url`/secret-length validation and `[REDACTED]`-secret `Debug`. `src/rss/` gained `auth.rs` (domain-separated `magnetize:rss:v1:{user_id}` HMAC tokens verified constant-time across all allowed users), `xml.rs` (dependency-free RSS 2.0 renderer escaping all five XML entities), and `server.rs` (axum 0.8 `/feed/{token}` route, strict headers, upfront `bind`, `CancellationToken`-driven graceful `serve`). Covered by 5 new `tests/config.rs` cases and 15 `tests/rss.rs` cases including a known HMAC vector, loopback server tests, and byte-identical 404 indistinguishability. `just check` green: 255 tests, 94.30% workspace line coverage.
+1. **Build Metadata & Uptime Formatting (`build.rs`, `src/build_info.rs`, `src/lib.rs`):**
+   - Add a pure-Rust `build.rs` (zero build-dependencies, zero subprocesses) that formats the build timestamp in UTC (`YYYY-MM-DD HH:MM:SS UTC`, honoring `SOURCE_DATE_EPOCH` if set, otherwise `SystemTime::now()`) and emits `cargo:rustc-env=MAGNETIZE_BUILD_DATE=...` plus `cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH`, `cargo:rerun-if-changed=Cargo.toml`, and `cargo:rerun-if-changed=build.rs`.
+   - Create `src/build_info.rs` (exported via `pub mod build_info;` in `src/lib.rs`) exposing:
+     - `pub const VERSION: &str = env!("CARGO_PKG_VERSION");`
+     - `pub const BUILD_DATE: &str = env!("MAGNETIZE_BUILD_DATE");`
+     - `pub fn format_uptime(elapsed: std::time::Duration) -> String` (compact human-readable uptime: e.g., `0s`, `45s`, `12m 5s`, `3h 14m`, `2d 5h 10m`).
 
-1. **Dependencies (`Cargo.toml` — zero OpenSSL / `native-tls`):**
-   - Add `axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }`, `hmac = "0.13"`, and `sha2 = "0.11"` (MIT/Apache-2.0, pure Rust). Keep `Cargo.toml` version at `0.1.3` until Phase 12.
-2. **Optional `[rss]` configuration (`src/config.rs` or `src/config/` submodule to stay `< 300 LOC`):**
-   - Add `#[serde(default)] pub rss: Option<RssConfig>` on `Config`.
-   - `RssConfig`:
-     - `bind_addr: String` (default `"127.0.0.1:8080"`, validated as `std::net::SocketAddr`)
-     - `public_url: String` (required when `[rss]` is present; valid `http`/`https` URL with host, no query/fragment)
-     - `secret: String` (required, trimmed length `>= 32`, no leading/trailing whitespace, redacted as `"[REDACTED]"` in `Debug`)
-     - `max_items: usize` (default `50`, validated `1..=500`)
-   - Existing configs without `[rss]` remain 100% valid (`rss: None`).
-3. **HMAC-SHA256 Token Derivation & Constant-Time Verification (`src/rss/auth.rs`):**
-   - Domain-separated message: `format!("magnetize:rss:v1:{user_id}")` with `Hmac<Sha256>` keyed by `secret.as_bytes()`, encoded as 64-char lowercase hex.
-   - `feed_url(&RssConfig, user_id) -> String`: `{public_url_trimmed}/feed/{token}` (preserving any reverse-proxy subpath on `public_url`).
-   - `verify_token(secret, allowed_user_ids, candidate) -> bool`: strictly validate 64 hex chars -> 32 bytes, then check ALL `allowed_user_ids` using `Mac::verify_slice` without short-circuiting so neither byte timing nor list-position timing leaks. Never log raw tokens.
-4. **Pure-Rust RSS 2.0 Magnet XML Renderer (`src/rss/xml.rs`):**
-   - Escape XML text and attributes (`&`, `<`, `>`, `"`, `'`).
-   - Filter to `JobPhase::Seeding` records having both `info_hash` and `magnet_link`.
-   - Sort newest-first by `updated_at` descending (tie-broken by `id` ascending), truncated to `max_items`.
-   - Emit valid RSS 2.0 `<rss version="2.0"><channel>...</channel></rss>` where each `<item>` contains `<title>`, `<link>` (escaped magnet URI with `&x.pe`), `<guid isPermaLink="false">{info_hash}</guid>`, `<pubDate>` (RFC 2822), and `<enclosure url="{escaped_magnet}" length="{size}" type="application/x-bittorrent" />`.
-5. **Axum 0.8 HTTP Server (`src/rss/server.rs` & `src/rss/mod.rs`):**
-   - Route `GET /feed/{token}` (using `axum` 0.8 `{token}` brace syntax, NOT `:token`).
-   - Valid token -> `200 OK`, `Content-Type: application/rss+xml; charset=utf-8`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, rendered XML body fetched live from `JobManager::list_jobs()`.
-   - Invalid token / unknown route -> `404 Not Found` with empty body (no auth hints, no token logging).
-   - Provide `bind(addr)` + `serve(listener, router, shutdown_token)` for clean startup error detection and `CancellationToken`-driven graceful shutdown.
-6. **Tests:** Comprehensive unit + live-loopback integration tests in `tests/config.rs` and `tests/rss.rs`.
+2. **CSPRNG Secret Generator (`Cargo.toml`, `src/rss/auth.rs`):**
+   - Add `getrandom` (pure Rust, matching the major version already in `Cargo.lock` where possible, zero OpenSSL/native-tls) to `Cargo.toml`.
+   - Add `pub fn generate_secret() -> Result<String>` in `src/rss/auth.rs` drawing 32 random bytes (256 bits of entropy) from the OS CSPRNG and encoding them as 64 lowercase hex characters (always satisfying `RssConfig` secret validation).
 
-### Phase 12 — `/feed` Bot Command, Server Wiring, Deployment Docs & `v0.2.0` `[DONE]`
+3. **CLI `--generate-secret` & `--version` (`src/main.rs`, `Dockerfile`):**
+   - Ensure `clap` enables `#[command(version)]` so `magnetize --version` prints the package version.
+   - Add `--generate-secret` flag to the CLI parser (`src/main.rs`). When passed:
+     - Execute BEFORE initializing `tracing_subscriber` and WITHOUT reading `/etc/magnetize/magnetize.toml`.
+     - Print ONLY the 64-char lowercase hex secret followed by `\n` to `stdout` and exit `0`.
+   - Capture `let started_at = std::time::Instant::now();` on daemon startup and pass it into `BotCore`.
+   - Update `Dockerfile`: `COPY build.rs ./` alongside `src/`, purge `target/release/build/magnetize*` with the stub artifacts before the final build, and verify `--config`, `--generate-secret`, and `--version` in the build-time guard.
 
-**Goal:** Expose `/feed` in Telegram, wire the optional RSS server into `src/main.rs` alongside the bot with graceful shutdown, document safe SSH-tunnel / Nginx / Docker deployment, and release `v0.2.0`.
+4. **Telegram Version Display & `/version` Command (`src/bot/mod.rs`, `src/bot/commands.rs`, `src/bot/ui.rs`):**
+   - Note: `src/bot/mod.rs` is at 297 LOC — extract command helpers into a small `src/bot/commands.rs` submodule so every `src/` file remains strictly `< 300 LOC`.
+   - Update the `/help` (and `/start`) banner from `🧲 magnetize` to `🧲 magnetize v{VERSION}` (e.g., `<b>🧲 magnetize v0.2.1</b>`) and list `/version` in the command list.
+   - Add `/version` (and `/version@<botname>` matching `/feed`/`/status`/`/help`), strictly behind the `allowed_user_ids` whitelist guard (`BotResponse::Ignore` for unauthorized senders).
+   - Render `/version` via a pure `pub fn version_text(uptime: Duration, rss_enabled: bool) -> String` helper in `src/bot/ui.rs` showing version (`v{VERSION}`), UTC build date, monotonic uptime, and RSS feed status (`enabled` / `disabled`, never leaking secret or URL).
 
-- Added `/feed` to the bot: `BotCore` takes an `Option<RssConfig>`, authorized users receive their personal `feed_url` HTML-escaped inside `<code>` with a keep-it-secret note (new pure `ui.rs` formatters `feed_text`/`FEED_DISABLED`; `HELP` moved to `ui.rs` and gained the `/feed` line), unauthorized senders drop before dispatch, and `/rss` is deliberately not an alias. `src/main.rs` binds the axum listener before the dispatcher (fail-fast on a bad `bind_addr`), `warn!`s on unspecified-address binds, spawns `rss::serve` with a dedicated `CancellationToken`, and drains it under a 5s timeout alongside `manager.shutdown()`. `stream_body` now treats a clean EOF before the declared total as a short read and retries from the flushed `.part` offset instead of finalizing a truncated file. Deployment docs: commented `[rss]` block with security notes in `config/magnetize.example.toml`, loopback `ports:` guidance in `docker-compose.yml`, and a README RSS section (secret generation, SSH tunnel, Nginx proxy, Docker caveat). Released as `v0.2.0`. `just check` green: 261 tests, 94.29% workspace line coverage.
+5. **Docs & Release Bump (`Cargo.toml`, `Cargo.lock`, `config/magnetize.example.toml`, `README.md`):**
+   - Bump `package.version` from `"0.2.0"` to `"0.2.1"` and update `Cargo.lock`.
+   - Update `config/magnetize.example.toml` and `README.md` to document `magnetize --generate-secret` (including `docker compose run --rm magnetize --generate-secret`) and `/version`.
 
-1. **Telegram `/feed` command (`src/bot/mod.rs`, `src/bot/parser.rs`, `src/bot/ui.rs` — stay strictly `< 300 LOC`):**
-   - Support `/feed` ONLY (no `/rss` alias; ignore optional `@botname` suffix if standard for Telegram commands).
-   - Unauthorized `user_id`s remain silently dropped before dispatch.
-   - If `rss` is `None`, reply that RSS feed support is not enabled in config.
-   - If `rss` is `Some(cfg)`, reply with the caller's personal `<code>{url}</code>` (HTML-escaped for one-tap copy) plus a short note to keep the private URL secret.
-   - Update `/start` / `/help` to document `/feed`.
-2. **Runtime lifecycle wiring (`src/main.rs`):**
-   - Pass `cfg.rss.clone()` into `BotCore`.
-   - If `cfg.rss` is `Some(rss_cfg)`: bind `TcpListener` upfront before starting the Telegram dispatcher (fail fast on port/bind error), spawn `rss::serve(...)` with a dedicated shutdown `CancellationToken`, and log the bound address (with a `tracing::warn!` if bound to an unspecified address like `0.0.0.0` or `::` reminding the operator to ensure TLS/reverse-proxy protection).
-   - On bot shutdown (Ctrl+C / SIGTERM), cancel the RSS shutdown token, await server termination cleanly, and run `manager.shutdown().await`.
-3. **Deployment & docs (`config/magnetize.example.toml`, `docker-compose.yml`, `README.md`, `Cargo.toml`):**
-   - Document commented `[rss]` block in `config/magnetize.example.toml` with explicit security warning explaining why binding directly to `0.0.0.0` without a reverse proxy/TLS is unsafe (plain HTTP + auth token in URL), plus Docker vs. bare-metal guidance.
-   - Add commented `127.0.0.1:8080:8080` port mapping guidance to `docker-compose.yml`.
-   - Update `README.md` with `/feed` usage, qBittorrent RSS subscription setup, SSH port-forwarding (`ssh -L 8080:127.0.0.1:8080 ...`), and Nginx HTTPS reverse-proxy snippet.
-   - Bump `Cargo.toml` `package.version` from `"0.1.3"` to `"0.2.0"` and update `Cargo.lock`.
-4. **Tests & gates:** Add `/feed` enabled/disabled/unauthorized/escaping tests in `tests/bot.rs` and `tests/bot_ui.rs`; verify `just check`, release `--config` guard, live daemon smoke test, and zero OpenSSL/native-tls.
+6. **Acceptance & Tests:**
+   - `tests/bot_ui.rs`: verify `help_text` renders `🧲 magnetize v0.2.1` and lists `/version`; verify `version_text` and `format_uptime` across seconds/minutes/hours/days boundaries and RSS enabled/disabled states.
+   - `tests/bot.rs`: verify authorized `/version` returns version, build date, uptime, and RSS status; verify unauthorized `/version` returns `BotResponse::Ignore`.
+   - `tests/rss.rs`: verify `generate_secret()` produces 64 lowercase hex chars, distinct outputs on consecutive calls, and passes `RssConfig` validation.
+   - `tests/cli.rs`: invoke `env!("CARGO_BIN_EXE_magnetize")` with `--generate-secret` (no config file required, exit `0`, single 64-hex line on `stdout`, empty `stderr`, two runs differ) and `--version` (contains `0.2.1`).
+   - Gates: `just check` green (`>= 85%` line coverage), release `--help`/`--version` guard, live daemon smoke test with zero orphan daemons, `cargo tree` free of `openssl-sys`/`native-tls`, and all `src/` files strictly `< 300 LOC`.
