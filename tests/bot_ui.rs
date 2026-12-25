@@ -233,6 +233,29 @@ fn unknown_total_pre_seeding_renders_downloaded_bytes_only() {
 }
 
 #[test]
+fn zero_total_pre_seeding_never_divides_by_zero() {
+    // `progress_segment` divides by the total, so its only caller must
+    // gate on a positive one: a persisted `Some(0)` total on a multi-URL
+    // never-started job must render the plain byte count — or no segment
+    // at all — never `nan%` or a bogus clamped `100%`.
+    let mut zeroed = job(JobPhase::Downloading);
+    zeroed.urls.push("https://a.test/second.gguf".to_owned());
+    zeroed.total_bytes = Some(0);
+    let text = status_text(&snapshot(vec![zeroed.clone()]));
+    assert!(text.contains("— 512 B"), "{text}");
+    assert!(!text.contains("100%"), "{text}");
+    // With nothing downloaded either, `0 / 0` would render `nan%`.
+    let mut stalled = zeroed;
+    stalled.downloaded_bytes = 0;
+    let stalled_text = status_text(&snapshot(vec![stalled]));
+    assert!(
+        stalled_text.ends_with("<code>downloading</code>\n"),
+        "{stalled_text}"
+    );
+    assert!(!stalled_text.contains("nan"), "{stalled_text}");
+}
+
+#[test]
 fn progress_bar_edges_match_the_rendering_rules() {
     assert_eq!(progress_bar(0.0, BAR_WIDTH), "▱".repeat(BAR_WIDTH));
     assert_eq!(progress_bar(0.3, BAR_WIDTH), "▰▰▰▱▱▱▱▱▱▱");
@@ -619,6 +642,12 @@ fn help_text_heads_the_version_banner_and_lists_version() {
     assert!(text.contains("/version"), "{text}");
     assert!(text.contains("/feed"), "{text}");
     assert!(text.contains("/status"), "{text}");
+    // Phase 14: the paused flags are documented, the dropped `name=` form
+    // is gone, and the banner pins the release.
+    assert!(text.contains("[-p]"), "{text}");
+    assert!(text.contains("--paused"), "{text}");
+    assert!(text.contains("magnetize v0.2.2"), "{text}");
+    assert!(!text.contains("name="), "{text}");
     // Only the header's `<b>` pair and `<code>`-free body stay balanced.
     assert_eq!(text.matches('<').count(), text.matches('>').count());
 }

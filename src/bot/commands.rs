@@ -11,23 +11,30 @@ impl BotCore {
                 text: format!("⚠️ {}", ui::truncate_escaped(&err, ERROR_SENTENCE_LIMIT)),
                 keyboard: None,
             },
-            Ok(request) => match self
-                .manager
-                .enqueue(request.urls, request.output_name)
-                .await
-            {
-                Ok(job) => BotResponse::Send {
-                    text: ui::queued_text(&job),
-                    keyboard: Some(job_keyboard(&job)),
-                },
-                Err(err) => BotResponse::Send {
-                    text: format!(
-                        "⚠️ {}",
-                        ui::truncate_escaped(&err.to_string(), ERROR_SENTENCE_LIMIT)
-                    ),
-                    keyboard: None,
-                },
-            },
+            Ok(request) => {
+                let result = if request.paused {
+                    self.manager
+                        .enqueue_paused(request.urls, request.output_name)
+                        .await
+                } else {
+                    self.manager
+                        .enqueue(request.urls, request.output_name)
+                        .await
+                };
+                match result {
+                    Ok(job) => BotResponse::Send {
+                        text: ui::queued_text(&job),
+                        keyboard: Some(job_keyboard(&job)),
+                    },
+                    Err(err) => BotResponse::Send {
+                        text: format!(
+                            "⚠️ {}",
+                            ui::truncate_escaped(&err.to_string(), ERROR_SENTENCE_LIMIT)
+                        ),
+                        keyboard: None,
+                    },
+                }
+            }
         }
     }
 

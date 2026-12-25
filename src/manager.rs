@@ -153,6 +153,25 @@ impl JobManager {
         urls: Vec<String>,
         output_name: Option<String>,
     ) -> Result<JobRecord> {
+        self.enqueue_with(urls, output_name, false).await
+    }
+
+    /// Like [`enqueue`](Self::enqueue), but the job lands in `Paused` with no
+    /// worker spawned: no HTTP requests or disk pre-flight until it is resumed.
+    pub async fn enqueue_paused(
+        &self,
+        urls: Vec<String>,
+        output_name: Option<String>,
+    ) -> Result<JobRecord> {
+        self.enqueue_with(urls, output_name, true).await
+    }
+
+    async fn enqueue_with(
+        &self,
+        urls: Vec<String>,
+        output_name: Option<String>,
+        paused: bool,
+    ) -> Result<JobRecord> {
         validate_urls(&urls)?;
         let id = Uuid::new_v4();
         let name = match output_name {
@@ -164,7 +183,11 @@ impl JobManager {
             id,
             name,
             urls,
-            phase: JobPhase::Queued,
+            phase: if paused {
+                JobPhase::Paused
+            } else {
+                JobPhase::Queued
+            },
             downloaded_bytes: 0,
             total_bytes: None,
             info_hash: None,
@@ -174,7 +197,6 @@ impl JobManager {
             created_at: now,
             updated_at: now,
         };
-        let (generation, token) = self.register_run(id).await;
         self.table.write().await.jobs.insert(id, record.clone());
         if let Err(err) = self.persist().await {
             let mut table = self.table.write().await;
@@ -182,7 +204,10 @@ impl JobManager {
             table.runs.remove(&id);
             return Err(err);
         }
-        tokio::spawn(pipeline::run(self.clone(), id, generation, token));
+        if !paused {
+            let (generation, token) = self.register_run(id).await;
+            tokio::spawn(pipeline::run(self.clone(), id, generation, token));
+        }
         Ok(record)
     }
 

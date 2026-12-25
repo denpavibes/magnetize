@@ -1,22 +1,27 @@
 //! `/add` argument parsing: whitespace/newline-separated URLs with an
-//! optional output-name flag — `name=NAME`, `-o NAME`/`-o=NAME`,
-//! `--output NAME`/`--output=NAME`, plus em/en-dash Telegram-typography
-//! aliases — and a quote-aware tokenizer that keeps whitespace inside
-//! `"…"`, `'…'`, `“…”`, and `‘…’`.
+//! optional output-name flag (`-o`/`--output`, glued or spaced, with
+//! em/en-dash aliases), a bare `-p`/`--paused` flag, and a tokenizer that
+//! keeps whitespace inside `"…"`, `'…'`, `“…”`, and `‘…’`.
 
 use url::Url;
 
 /// Output-name flags whose value is the *next* token (`-o NAME` form).
 const OUTPUT_FLAGS: [&str; 4] = ["--output", "—output", "–output", "-o"];
 
-/// Output-name flags whose value is glued after `=` (`name=NAME` form).
-const NAME_PREFIXES: [&str; 5] = ["name=", "-o=", "--output=", "—output=", "–output="];
+/// Output-name flags whose value is glued after `=` (`-o=NAME` form).
+const NAME_PREFIXES: [&str; 4] = ["-o=", "--output=", "—output=", "–output="];
 
-/// A validated `/add` request ready for [`crate::manager::JobManager::enqueue`].
+/// Bare pause flags: queue the job `Paused` without starting it. They never
+/// take a value; value-attached and duplicate forms are rejected.
+const PAUSE_FLAGS: [&str; 4] = ["--paused", "—paused", "–paused", "-p"];
+
+/// A validated `/add` request ready for [`crate::manager::JobManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddRequest {
     pub urls: Vec<String>,
     pub output_name: Option<String>,
+    /// Queue the job `Paused`: no worker or disk check until it is resumed.
+    pub paused: bool,
 }
 
 /// Parses the argument string following `/add`. Errors are user-facing
@@ -24,11 +29,12 @@ pub struct AddRequest {
 pub fn parse_add(args: &str) -> Result<AddRequest, String> {
     let mut urls = Vec::new();
     let mut output_name = None;
+    let mut paused = false;
     let tokens = tokenize(args)?;
     let mut index = 0;
     while let Some(token) = tokens.get(index) {
         index += 1;
-        // Glued forms (`name=NAME`, `-o=NAME`, `--output=NAME`, …).
+        // Glued forms (`-o=NAME`, `--output=NAME`, …).
         if let Some(prefix) = NAME_PREFIXES
             .iter()
             .find(|prefix| token.starts_with(**prefix))
@@ -48,6 +54,20 @@ pub fn parse_add(args: &str) -> Result<AddRequest, String> {
             output_name = Some(parse_output_name(value)?);
             continue;
         }
+        // Bare pause flags: `-p`, `--paused`, and the em/en-dash aliases.
+        if PAUSE_FLAGS.contains(&token.as_str()) {
+            if paused {
+                return Err(format!("'{token}' was given twice"));
+            }
+            paused = true;
+            continue;
+        }
+        // Value-attached pause forms (`-p=true`, `paused=…`) are rejected.
+        if let Some((flag, _)) = token.split_once('=') {
+            if PAUSE_FLAGS.contains(&flag) || flag == "paused" {
+                return Err(format!("'{flag}' takes no value"));
+            }
+        }
         if token.starts_with('-') {
             return Err(format!("unknown flag '{token}'"));
         }
@@ -57,7 +77,11 @@ pub fn parse_add(args: &str) -> Result<AddRequest, String> {
     if urls.is_empty() {
         return Err("no download URLs given".to_owned());
     }
-    Ok(AddRequest { urls, output_name })
+    Ok(AddRequest {
+        urls,
+        output_name,
+        paused,
+    })
 }
 
 /// The matching close for an opening quote character. `”` and `’` are
@@ -71,9 +95,8 @@ fn quote_closer(ch: char) -> Option<char> {
     }
 }
 
-/// True when a quote at this point may open a quoted region: at a token
-/// start, or immediately after `=` in a name flag. Mid-token apostrophes
-/// (e.g. `it's-file.gguf` in a URL) never enter quote mode.
+/// True when a quote may open a quoted region: at a token start, or right
+/// after `=` in a name flag. Mid-token apostrophes never enter quote mode.
 fn quote_opens(current: &str) -> bool {
     current.is_empty() || NAME_PREFIXES.contains(&current)
 }
@@ -114,8 +137,7 @@ fn tokenize(args: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-/// Validates one `--output` flag value: trims it and rejects blanks. Pure —
-/// the caller decides what to do with the result.
+/// Validates one output-flag value: trims it and rejects blanks.
 fn parse_output_name(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -142,6 +164,7 @@ mod tests {
         let request = parse_add("https://a.test/one.bin").unwrap();
         assert_eq!(request.urls, ["https://a.test/one.bin"]);
         assert_eq!(request.output_name, None);
+        assert!(!request.paused);
 
         let request = parse_add("https://a.test/one.bin\nhttps://a.test/two.bin").unwrap();
         assert_eq!(request.urls.len(), 2);
@@ -185,12 +208,38 @@ mod tests {
 
         let err = parse_add("https://a.test/ok ftp://b.test/no").unwrap_err();
         assert!(err.contains("http or https"), "{err}");
+        let err = parse_add("https://a.test/x name=Foo").unwrap_err();
+        assert!(err.contains("not a valid URL"), "{err}");
+    }
+
+    #[test]
+    fn parses_bare_pause_flags_anywhere() {
+        for args in [
+            "-p https://a.test/x",
+            "https://a.test/x -p",
+            "https://a.test/x -o name —paused",
+            "https://a.test/x --output \"My Model\" –paused",
+        ] {
+            let request = parse_add(args).unwrap();
+            assert!(request.paused, "{args}");
+            assert_eq!(request.urls, ["https://a.test/x"]);
+        }
+        for (args, hint) in [
+            ("-p=true https://a.test/x", "takes no value"),
+            ("--paused=true https://a.test/x", "takes no value"),
+            ("—paused=true https://a.test/x", "takes no value"),
+            ("paused=true https://a.test/x", "takes no value"),
+            ("-p -p https://a.test/x", "given twice"),
+            ("-p --paused https://a.test/x", "given twice"),
+        ] {
+            let err = parse_add(args).unwrap_err();
+            assert!(err.contains(hint), "{args} -> {err}");
+        }
     }
 
     #[test]
     fn parses_glued_name_forms_and_dash_aliases() {
         for args in [
-            "https://a.test/x name=model.bin",
             "https://a.test/x -o=model.bin",
             "https://a.test/x --output=model.bin",
             "https://a.test/x —output=model.bin",
@@ -209,10 +258,10 @@ mod tests {
         // Quoted values keep their inner spaces in every flag form, ASCII
         // and curly alike.
         for (args, expected) in [
-            ("https://a.test/x name=\"My Model\"", "My Model"),
-            ("https://a.test/x name='My Model'", "My Model"),
-            ("https://a.test/x name=\u{201c}My Model\u{201d}", "My Model"),
-            ("https://a.test/x name=\u{2018}My Model\u{2019}", "My Model"),
+            ("https://a.test/x -o=\"My Model\"", "My Model"),
+            ("https://a.test/x -o='My Model'", "My Model"),
+            ("https://a.test/x -o=\u{201c}My Model\u{201d}", "My Model"),
+            ("https://a.test/x -o=\u{2018}My Model\u{2019}", "My Model"),
             ("https://a.test/x -o \"My Model\"", "My Model"),
             ("https://a.test/x --output \"Foo\"", "Foo"),
             ("https://a.test/x --output 'My Model'", "My Model"),
@@ -228,18 +277,18 @@ mod tests {
         // Unclosed quoted values — ASCII and curly — are rejected.
         for args in [
             "https://a.test/x --output \"My Model",
-            "https://a.test/x name=\"My Model",
-            "https://a.test/x name=\u{201c}My Model",
+            "https://a.test/x -o=\"My Model",
+            "https://a.test/x —output=\u{201c}My Model",
         ] {
             let err = parse_add(args).unwrap_err();
             assert!(err.contains("unclosed quote"), "{args} -> {err}");
         }
         // Empty quoted values are rejected.
         for args in [
-            "https://a.test/x name=\"\"",
+            "https://a.test/x -o=\"\"",
             "https://a.test/x -o ''",
             "https://a.test/x --output \"\"",
-            "https://a.test/x name=\u{201c}\u{201d}",
+            "https://a.test/x —output=\u{201c}\u{201d}",
             "https://a.test/x -o \u{2018}\u{2019}",
         ] {
             let err = parse_add(args).unwrap_err();

@@ -46,7 +46,7 @@ is testable without network access.
 
 | Input | Effect |
 | --- | --- |
-| `/add <url>…` (alias `/download`) | Queue one or more URLs; optional `name=NAME`, `-o NAME`, or `--output NAME` (quote names containing spaces) |
+| `/add <url>…` (alias `/download`) | Queue one or more URLs; optional `-o NAME`/`--output NAME`, and `-p`/`--paused` to queue without downloading (quote names containing spaces) |
 | Paste a bare (multi-line) URL | Same as `/add` |
 | `/status` (alias `/list`) | Disk space, Transmission status, and all jobs |
 | `/feed` | Your personal authenticated RSS feed URL (requires `[rss]` in the config) |
@@ -54,8 +54,10 @@ is testable without network access.
 | `/start`, `/help` | Command overview |
 | Inline buttons on job cards | ⏸ pause · ▶ resume · 🔄 refresh · 🧲 magnet · ❌ cancel · 🗑 delete |
 
-Example: `/add https://a.test/model.gguf name="My Model.gguf"` queues the
-download under the quoted name; `-o NAME` and `--output NAME` are aliases.
+Example: `/add https://a.test/model.gguf -o "My Model.gguf"` queues the
+download under the quoted name; `--output NAME` is an alias. Add `-p`
+(`--paused`, or the Telegram-typography `—paused` / `–paused`) to queue a
+job without starting the download until it is resumed from its job card.
 
 While a job is still pre-seeding, **❌ Cancel** is two-step: ❌ Confirm Cancel
 purges the staged partial files, ↩ Keep backs out. Once the torrent is live,

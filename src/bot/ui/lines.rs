@@ -2,8 +2,8 @@
 //! the `Phase:`/`Progress:`/`Size:` segments and the per-job `/status` line.
 
 use super::{
-    BAR_WIDTH, NAME_LIMIT, bundle_fraction, file_fraction, human_bytes, percent, percentage,
-    progress_bar, truncate_escaped,
+    BAR_WIDTH, NAME_LIMIT, bundle_fraction, file_fraction, human_bytes, percentage, progress_bar,
+    truncate_escaped,
 };
 use crate::domain::{DownloadProgress, JobPhase, JobRecord, TorrentStatus};
 
@@ -19,13 +19,14 @@ fn bundle_size(job: &JobRecord, torrent: Option<&TorrentStatus>) -> u64 {
         )
 }
 
-/// The `<done> / <total> (<pct>%)` segment for pre-seeding jobs.
+/// The `<done> / <total> (<pct>%)` segment for pre-seeding jobs. The caller
+/// only invokes this with a positive total.
 pub(super) fn progress_segment(downloaded: u64, total: u64) -> String {
     format!(
         "{} / {} ({}%)",
         human_bytes(downloaded),
         human_bytes(total),
-        percent(downloaded, total)
+        percentage((downloaded as f64 / total as f64).clamp(0.0, 1.0))
     )
 }
 

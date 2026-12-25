@@ -36,8 +36,9 @@ const NOTIFY_FOOTER_RESERVE: usize = 32;
 /// The command-overview body: commands, button legend, and the cancel/delete
 /// note (the versioned banner is prepended by [`help_text`]).
 const HELP_BODY: &str = concat!(
-    "/add &lt;url&gt;… [name=NAME] [-o NAME] [--output NAME] — queue downloads\n",
-    "Quote names with spaces: name=\"My Model\" (—output / –output work too)\n",
+    "/add &lt;url&gt;… [-o NAME] [--output NAME] [-p] — queue downloads\n",
+    "Quote names with spaces: -o \"My Model\" (—output / –output work too)\n",
+    "-p / --paused (—paused / –paused) queues without downloading yet\n",
     "/status — disk space, Transmission, and all jobs\n",
     "/feed — your personal authenticated RSS feed URL\n",
     "/version — version, build date, uptime, and RSS status\n",
@@ -118,13 +119,6 @@ pub fn truncate_escaped(raw: &str, limit: usize) -> String {
     }
     out.push('…');
     out
-}
-
-fn percent(done: u64, total: u64) -> u64 {
-    if total == 0 {
-        return 0;
-    }
-    ((done as f64 / total as f64) * 100.0).min(100.0).round() as u64
 }
 
 /// The HTML job card, optionally enriched with a live Transmission status

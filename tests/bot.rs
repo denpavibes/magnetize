@@ -310,9 +310,9 @@ async fn add_accepts_output_flags_and_bare_urls() {
     // Bare (unprefixed) URL goes straight to /add.
     let bare = bot.on_message(OWNER, "https://a.test/other.bin").await;
     assert!(matches!(bare, BotResponse::Send { .. }));
-    // Glued `name="…"` form keeps its quoted spaces.
+    // Glued `-o="…"` form keeps its quoted spaces.
     let named = bot
-        .on_message(OWNER, "/add https://a.test/y name=\"My Model\"")
+        .on_message(OWNER, "/add https://a.test/y -o=\"My Model\"")
         .await;
     assert!(matches!(named, BotResponse::Send { .. }));
     let jobs = h.manager.list_jobs().await;
@@ -345,10 +345,10 @@ async fn add_accepts_every_output_flag_and_quote_form() {
         "—output=emglued.bin",
         "–output en.bin",
         "–output=en2.bin",
-        "name=\"My Model\"",
-        "name='My Model'",
-        "name=\u{201c}My Model\u{201d}",
-        "name=\u{2018}My Model\u{2019}",
+        "-o=\"My Model\"",
+        "-o='My Model'",
+        "-o=\u{201c}My Model\u{201d}",
+        "-o=\u{2018}My Model\u{2019}",
         "--output \"Foo\"",
     ] {
         let response = bot
@@ -388,8 +388,8 @@ async fn add_warns_on_bad_quotes_and_keeps_mid_token_apostrophes() {
     let bot = core(&h);
     // Unclosed quotes — ASCII and curly — are friendly warnings.
     for args in [
-        "/add https://a.test/x name=\"My Model",
-        "/add https://a.test/x name=\u{201c}My Model",
+        "/add https://a.test/x -o=\"My Model",
+        "/add https://a.test/x -o=\u{201c}My Model",
     ] {
         let response = bot.on_message(OWNER, args).await;
         let BotResponse::Send { text, .. } = response else {
@@ -400,7 +400,7 @@ async fn add_warns_on_bad_quotes_and_keeps_mid_token_apostrophes() {
     }
     // Empty quoted values warn about the blank output name.
     for args in [
-        "/add https://a.test/x name=\u{201c}\u{201d}",
+        "/add https://a.test/x -o=\u{201c}\u{201d}",
         "/add https://a.test/x -o \u{2018}\u{2019}",
     ] {
         let response = bot.on_message(OWNER, args).await;
@@ -410,6 +410,15 @@ async fn add_warns_on_bad_quotes_and_keeps_mid_token_apostrophes() {
         assert!(text.starts_with("⚠️"), "{text}");
         assert!(text.contains("must not be empty"), "{text}");
     }
+    // The dropped `name=NAME` form is now just another (invalid) URL.
+    let response = bot
+        .on_message(OWNER, "/add https://a.test/x name=Foo")
+        .await;
+    let BotResponse::Send { text, .. } = response else {
+        panic!("expected Send for name=, got {response:?}");
+    };
+    assert!(text.starts_with("⚠️"), "{text}");
+    assert!(text.contains("not a valid URL"), "{text}");
     // None of the failing messages queued anything.
     assert!(h.manager.list_jobs().await.is_empty());
     // A mid-token apostrophe in a URL stays literal.
@@ -432,6 +441,98 @@ async fn add_rejects_missing_urls_and_bad_schemes() {
             panic!("expected Send for {text}, got {response:?}");
         };
         assert!(text.starts_with("⚠️"), "{text}");
+    }
+    // Nothing was queued.
+    assert!(h.manager.list_jobs().await.is_empty());
+}
+
+// ---- Phase 14: the `-p`/`--paused` enqueue flag ----
+
+#[tokio::test]
+async fn add_paused_flag_queues_a_never_started_job() {
+    // A successful script and a healthy disk probe: a spawned worker would
+    // race straight to `Seeding`, so a record that *stays* `Paused` proves
+    // the enqueue spawned neither the pipeline nor the disk pre-flight.
+    let dl = Arc::new(ScriptedDownloader::new(
+        vec![success("sleeper", false)],
+        Some(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        }),
+    ));
+    let h = Harness::build_with_downloader(dl);
+    let bot = core(&h);
+
+    let response = bot
+        .on_message(OWNER, "/add -p https://a.test/sleeper")
+        .await;
+    let BotResponse::Send { text, keyboard } = &response else {
+        panic!("unexpected response: {response:?}");
+    };
+    assert!(text.starts_with("✅ Queued <b>sleeper</b>"), "{text}");
+    assert!(text.contains("Phase: <code>paused</code>"), "{text}");
+    // The never-started card offers the pre-seeding trio.
+    assert_eq!(
+        labels(keyboard.as_ref().expect("paused keyboard")),
+        ["▶ Resume", "🔄 Refresh", "❌ Cancel"]
+    );
+
+    let job = h.manager.list_jobs().await.into_iter().next().expect("job");
+    assert_eq!(job.phase, JobPhase::Paused);
+    assert!(job.info_hash.is_none());
+
+    // Nothing moves: no worker was spawned behind the paused record.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        h.manager.get_job(job.id).await.expect("job").phase,
+        JobPhase::Paused
+    );
+    assert!(h.engine.calls().is_empty());
+
+    // The card's ▶ Resume button runs the full pipeline to `Seeding`.
+    let resumed = bot.on_callback(OWNER, &format!("r:{}", hex(job.id))).await;
+    assert!(matches!(resumed, BotResponse::Send { .. }));
+    let seeded = wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    assert!(seeded.info_hash.is_some());
+}
+
+#[tokio::test]
+async fn add_accepts_the_dash_homoglyphs_of_the_paused_flag() {
+    let h = Harness::build(vec![common::Outcome::CancelGate], 2);
+    let bot = core(&h);
+    for (index, flag) in ["-p", "--paused", "—paused", "–paused"]
+        .into_iter()
+        .enumerate()
+    {
+        let text = format!("/add {flag} https://a.test/dash{index}");
+        let response = bot.on_message(OWNER, &text).await;
+        assert!(matches!(response, BotResponse::Send { .. }), "{text}");
+    }
+    let jobs = h.manager.list_jobs().await;
+    assert_eq!(jobs.len(), 4);
+    for job in &jobs {
+        assert_eq!(job.phase, JobPhase::Paused, "{} queued unpaused", job.name);
+    }
+}
+
+#[tokio::test]
+async fn add_warns_on_repeated_and_value_attached_paused_flags() {
+    let h = Harness::build(vec![common::Outcome::CancelGate], 2);
+    let bot = core(&h);
+    for text in [
+        "/add -p -p https://a.test/x",
+        "/add https://a.test/x -p -p",
+        "/add https://a.test/x --paused -p",
+        "/add —paused -p https://a.test/x",
+        "/add -p=true https://a.test/x",
+        "/add --paused=yes https://a.test/x",
+        "/add paused=yes https://a.test/x",
+    ] {
+        let response = bot.on_message(OWNER, text).await;
+        let BotResponse::Send { text: body, .. } = response else {
+            panic!("expected Send for {text:?}, got {response:?}");
+        };
+        assert!(body.starts_with("⚠️"), "{text:?}: {body}");
     }
     // Nothing was queued.
     assert!(h.manager.list_jobs().await.is_empty());

@@ -14,9 +14,8 @@ WORKDIR /build
 
 # Dependency cache layer: stub sources plus the pinned manifest let `cargo
 # build` bake every dependency into this layer, so source-only changes
-# below recompile just the `magnetize` crate itself. `build.rs` rides along
-# because Cargo treats it as a manifest input.
-COPY Cargo.toml Cargo.lock build.rs ./
+# below recompile just the `magnetize` crate itself.
+COPY Cargo.toml Cargo.lock ./
 # After the stub build, purge the stub sources *and* every artifact they
 # fingerprinted against (binary, build-script output, deps, fingerprints) so
 # the real build can never silently reuse the stub binary: preserved
@@ -41,11 +40,12 @@ COPY src/ src/
 RUN touch src/lib.rs src/main.rs \
     && cargo build --release --locked
 # Guard: the stub binary prints no help, so a silently reused stub fails the
-# build here instead of shipping a broken image. Also pins the Phase 13 CLI
-# surface: both new flags in `--help` and the stamped version in `--version`.
+# build here instead of shipping a broken image. Also pins the CLI surface:
+# both flags in `--help` and a stamped semver in `--version` (version-
+# agnostic, so a release bump never breaks the Docker build).
 RUN ./target/release/magnetize --help | grep -q -- '--config' \
     && ./target/release/magnetize --help | grep -q -- '--generate-secret' \
-    && ./target/release/magnetize --version | grep -q '0\.2\.1'
+    && ./target/release/magnetize --version | grep -Eq '^magnetize [0-9]+\.[0-9]+\.[0-9]+'
 
 FROM debian:bookworm-slim
 

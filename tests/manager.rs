@@ -1427,3 +1427,125 @@ async fn deleting_a_queued_job_cleans_staging() {
         JobPhase::Downloading
     );
 }
+
+// ---- Phase 14: enqueue_paused, resume, and never-started cancel/delete ----
+
+#[tokio::test]
+async fn enqueue_paused_starts_no_worker_and_persists_paused() {
+    // `space: None` makes the pipeline's disk pre-flight fail: a job that
+    // spawned a worker would settle in `Failed`, so one that *stays*
+    // `Paused` proves neither the downloader nor the disk probe ran.
+    let dl = Arc::new(ScriptedDownloader::new(vec![Outcome::CancelGate], None));
+    let h = Harness::build_with_downloader(dl.clone());
+    let job = h
+        .manager
+        .enqueue_paused(vec![url("sleeper")], Some("sleeper.bin".to_owned()))
+        .await
+        .unwrap();
+
+    assert_eq!(job.phase, JobPhase::Paused);
+    assert!(job.info_hash.is_none());
+    assert_eq!(job.downloaded_bytes, 0);
+    assert!(job.total_bytes.is_none());
+
+    // No worker was spawned: the record stays `Paused` and nothing touched
+    // the downloader, the disk probe, or Transmission.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        h.manager.get_job(job.id).await.expect("job").phase,
+        JobPhase::Paused
+    );
+    assert!(h.engine.calls().is_empty());
+    assert!(dl.cleanup_calls().is_empty());
+
+    // The paused record is durable: it round-trips through the store.
+    let saved = h.store.load().await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, job.id);
+    assert_eq!(saved[0].phase, JobPhase::Paused);
+}
+
+#[tokio::test]
+async fn resume_from_enqueue_paused_runs_the_pipeline_end_to_end() {
+    let dl = Arc::new(ScriptedDownloader::new(
+        vec![success("woken", false)],
+        Some(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        }),
+    ));
+    let h = Harness::build_with_downloader(dl);
+    let job = h
+        .manager
+        .enqueue_paused(vec![url("woken")], None)
+        .await
+        .unwrap();
+    assert_eq!(job.phase, JobPhase::Paused);
+
+    // The pre-seeding resume path: a fresh run is registered and the
+    // pipeline replays from the (empty) staging root to `Seeding`.
+    let queued = h.manager.resume(job.id).await.unwrap();
+    assert_eq!(queued.phase, JobPhase::Queued);
+    let seeded = wait_phase(&h.manager, job.id, JobPhase::Seeding).await;
+    assert!(seeded.info_hash.is_some());
+    // The finalized payload landed in the downloads directory.
+    assert!(h.downloads_dir().join("woken.bin").exists());
+}
+
+#[tokio::test]
+async fn recover_keeps_a_never_started_paused_job() {
+    let h = Harness::build(vec![Outcome::CancelGate], 2);
+    let job = h
+        .manager
+        .enqueue_paused(vec![url("dream")], None)
+        .await
+        .unwrap();
+    assert_eq!(job.phase, JobPhase::Paused);
+
+    // Recovery rewrites `Queued`/`Downloading`/`Hashing` to `Paused` but
+    // never starts a worker: the never-started record survives untouched.
+    h.manager.recover().await.unwrap();
+    let restored = h.manager.get_job(job.id).await.expect("job");
+    assert_eq!(restored.phase, JobPhase::Paused);
+    assert!(h.engine.calls().is_empty());
+}
+
+#[tokio::test]
+async fn cancel_and_delete_a_never_started_paused_job() {
+    // A never-started paused job has no staging directory, yet both cancel
+    // paths still run the staging cleanup — which is idempotent on a
+    // missing root (the real downloader tolerates `NotFound`).
+    let dl = Arc::new(ScriptedDownloader::new(vec![Outcome::CancelGate], None));
+    let h = Harness::build_with_downloader(dl.clone());
+
+    let first = h
+        .manager
+        .enqueue_paused(vec![url("never")], None)
+        .await
+        .unwrap();
+    let cancelled = h
+        .manager
+        .cancel_pre_seeding(first.id)
+        .await
+        .expect("cancel ok")
+        .expect("job was still pre-seeding");
+    assert_eq!(cancelled.phase, JobPhase::Paused);
+    assert!(h.manager.get_job(first.id).await.is_none());
+    assert_eq!(
+        dl.cleanup_calls(),
+        [CleanupCall {
+            urls: vec![url("never")],
+            output_name: None,
+        }]
+    );
+
+    let second = h
+        .manager
+        .enqueue_paused(vec![url("never2")], None)
+        .await
+        .unwrap();
+    h.manager.delete(second.id, false).await.unwrap();
+    assert!(h.manager.get_job(second.id).await.is_none());
+    assert_eq!(dl.cleanup_calls().len(), 2);
+    assert!(h.store.load().await.unwrap().is_empty());
+}
