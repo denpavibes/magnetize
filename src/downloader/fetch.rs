@@ -17,9 +17,10 @@ use url::Url;
 use super::names::{content_disposition_filename, sanitize_component, url_basename};
 use super::progress::ProgressContext;
 use super::staging;
+use super::transfer;
 use super::transfer::{
-    ContentRange, current_len, header_value, open_partial, parse_content_range, report_progress,
-    retry_or_fail, send_request, truncate_partial,
+    ContentRange, current_len, header_value, open_partial, parse_content_range, retry_or_fail,
+    send_request, truncate_partial,
 };
 use crate::domain::{DiskSpace, DownloadProgress};
 use crate::error::{MagnetizeError, Result};
@@ -71,7 +72,6 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
         let content_length =
             header_value(&headers, CONTENT_LENGTH).and_then(|raw| raw.parse::<u64>().ok());
         let step = classify_response(
-            &headers,
             status,
             content_range,
             content_length,
@@ -91,7 +91,15 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
                     Err(err) => return Err(err),
                 }
             }
-            FetchStep::Complete(outcome) => return Ok(outcome),
+            FetchStep::Complete(offset) => {
+                // The `.part` already holds the whole member: emit the file
+                // boundary tick so the finished file is reflected immediately.
+                boundary_tick(&params, offset);
+                return Ok(FetchOutcome {
+                    filename: resolve_filename(&headers, &params),
+                    bytes: offset,
+                });
+            }
             FetchStep::Retryable(err) => retry_or_fail(&params, &mut attempt, err).await?,
             FetchStep::Restart => {
                 restart_allowed = false;
@@ -107,8 +115,8 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
 enum FetchStep {
     /// Stream the response body from the (possibly reset) offset.
     Stream { offset: u64, total: Option<u64> },
-    /// The `.part` already holds the whole member.
-    Complete(FetchOutcome),
+    /// The `.part` already holds the whole member, at this byte length.
+    Complete(u64),
     /// A retryable status: back off and repeat the request.
     Retryable(MagnetizeError),
     /// Consume the one-shot restart budget: truncate and retry from zero.
@@ -118,9 +126,10 @@ enum FetchStep {
 }
 
 /// Classifies one response status into the [`FetchStep`] the fetch loop must
-/// take, resolving the stream offset and total along the way.
+/// take, resolving the stream offset and total along the way. Pure decision
+/// logic: every side effect (streaming, progress ticks, truncation) happens
+/// in [`download_one`].
 fn classify_response(
-    headers: &HeaderMap,
     status: StatusCode,
     content_range: Option<ContentRange>,
     content_length: Option<u64>,
@@ -159,13 +168,9 @@ fn classify_response(
     }
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         if offset > 0 && range_total == Some(offset) {
-            // The `.part` already holds the whole member: emit the file
-            // boundary tick so the finished file is reflected immediately.
-            report_progress(params.progress_tx, params.progress.boundary_tick(offset));
-            return FetchStep::Complete(FetchOutcome {
-                filename: resolve_filename(headers, params),
-                bytes: offset,
-            });
+            // The `.part` already holds the whole member; the loop emits the
+            // file boundary tick when it settles the outcome.
+            return FetchStep::Complete(offset);
         }
         return restart_step(
             restart_allowed,
@@ -293,7 +298,7 @@ async fn stream_body(
         } else {
             0
         };
-        report_progress(
+        transfer::report_progress(
             params.progress_tx,
             params.progress.stream_tick(written, total, speed_bps),
         );
@@ -315,7 +320,7 @@ async fn stream_body(
     }
     // File-boundary tick: the member is complete, so a Refresh landing while
     // the next URL is still connecting already counts this file.
-    report_progress(params.progress_tx, params.progress.boundary_tick(written));
+    boundary_tick(params, written);
     Ok(StreamOutcome::Done(FetchOutcome {
         filename,
         bytes: written,
@@ -354,4 +359,13 @@ async fn available_space(path: &Path) -> Result<DiskSpace> {
                 std::io::Error::other(format!("disk-space probe task failed: {err}")),
             )
         })?
+}
+
+/// Emits the file-boundary tick for a just-completed member, so a Refresh
+/// landing mid-bundle already counts the finished file.
+fn boundary_tick(params: &FetchParams<'_>, file_bytes: u64) {
+    transfer::report_progress(
+        params.progress_tx,
+        params.progress.boundary_tick(file_bytes),
+    );
 }
