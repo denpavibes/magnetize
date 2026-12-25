@@ -3,6 +3,8 @@
 //! client, Telegram bot), recovers persisted jobs, and runs the dispatcher
 //! until Ctrl-C.
 
+#![cfg_attr(not(test), warn(clippy::cognitive_complexity, clippy::too_many_lines))]
+
 use std::{
     net::{IpAddr, SocketAddr},
     process::ExitCode,
@@ -89,19 +91,7 @@ async fn run(config_path: &std::path::Path, started_at: std::time::Instant) -> R
     let config = Config::load(config_path)?;
     tracing::info!(config = %config_path.display(), "loaded configuration");
 
-    let public_ip = match &config.transmission.public_ip {
-        Some(ip) => Some(ip.clone()),
-        None => match detect_public_ip().await {
-            Some(ip) => {
-                tracing::info!(%ip, "auto-detected public IP");
-                Some(ip.to_string())
-            }
-            None => {
-                tracing::warn!("public-IP auto-detection failed; announcing no address");
-                None
-            }
-        },
-    };
+    let public_ip = resolve_public_ip(&config).await;
 
     let bot = Bot::new(config.telegram.bot_token.clone());
     let notifier: Arc<dyn Notifier> = Arc::new(TelegramNotifier::new(
@@ -118,34 +108,7 @@ async fn run(config_path: &std::path::Path, started_at: std::time::Instant) -> R
 
     // Optional RSS feed server: the listener binds before the dispatcher
     // starts so a bad `bind_addr` fails fast with a clear error.
-    let mut rss_handle = None;
-    let rss_shutdown = CancellationToken::new();
-    if let Some(rss_cfg) = &config.rss {
-        let listener = server::bind(&rss_cfg.bind_addr).await?;
-        if rss_cfg
-            .bind_addr
-            .parse::<SocketAddr>()
-            .is_ok_and(|addr| addr.ip().is_unspecified())
-        {
-            tracing::warn!(
-                addr = %rss_cfg.bind_addr,
-                "RSS feed server bound to an unspecified address: the feed is plain\n\
-                 HTTP with auth tokens in the URL path — terminate TLS in a reverse\n\
-                 proxy or publish the port on host loopback only"
-            );
-        }
-        let app = server::router(
-            Arc::new(manager.clone()),
-            rss_cfg.clone(),
-            config.telegram.allowed_user_ids.clone(),
-        );
-        rss_handle = Some(tokio::spawn(server::serve(
-            listener,
-            app,
-            rss_shutdown.clone(),
-        )));
-        tracing::info!(addr = %rss_cfg.bind_addr, "RSS feed server listening");
-    }
+    let rss = start_rss_server(&config, manager.clone()).await?;
 
     let core = Arc::new(BotCore::new(
         manager.clone(),
@@ -154,18 +117,79 @@ async fn run(config_path: &std::path::Path, started_at: std::time::Instant) -> R
         started_at,
     ));
     run_dispatcher(bot, core).await;
-    if let Some(handle) = rss_handle {
-        rss_shutdown.cancel();
-        match tokio::time::timeout(RSS_SHUTDOWN_GRACE, handle).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => tracing::error!(%err, "RSS feed server exited with an error"),
-            Ok(Err(err)) => tracing::error!(%err, "RSS feed server task failed"),
-            Err(_) => tracing::error!("RSS feed server did not drain in time"),
-        }
+    if let Some((handle, shutdown)) = rss {
+        drain_rss_server(handle, shutdown).await;
     }
     manager.shutdown().await;
     tracing::info!("dispatcher stopped; shutdown complete");
     Ok(())
+}
+
+/// The announced public IP: the configured value when present, otherwise
+/// auto-detection (whose failure is only a warning — the tracker simply
+/// learns no address).
+async fn resolve_public_ip(config: &Config) -> Option<String> {
+    if let Some(ip) = &config.transmission.public_ip {
+        return Some(ip.clone());
+    }
+    match detect_public_ip().await {
+        Some(ip) => {
+            tracing::info!(%ip, "auto-detected public IP");
+            Some(ip.to_string())
+        }
+        None => {
+            tracing::warn!("public-IP auto-detection failed; announcing no address");
+            None
+        }
+    }
+}
+
+/// Binds and spawns the optional RSS feed server, returning its task and
+/// shutdown token; `None` when `[rss]` is not configured. The bind happens
+/// eagerly so a bad `bind_addr` fails fast with a clear error.
+async fn start_rss_server(
+    config: &Config,
+    manager: JobManager,
+) -> Result<Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>> {
+    let Some(rss_cfg) = &config.rss else {
+        return Ok(None);
+    };
+    let listener = server::bind(&rss_cfg.bind_addr).await?;
+    if rss_cfg
+        .bind_addr
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_unspecified())
+    {
+        tracing::warn!(
+            addr = %rss_cfg.bind_addr,
+            "RSS feed server bound to an unspecified address: the feed is plain\n\
+             HTTP with auth tokens in the URL path — terminate TLS in a reverse\n\
+             proxy or publish the port on host loopback only"
+        );
+    }
+    let app = server::router(
+        Arc::new(manager.clone()),
+        rss_cfg.clone(),
+        config.telegram.allowed_user_ids.clone(),
+    );
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(server::serve(listener, app, shutdown.clone()));
+    tracing::info!(addr = %rss_cfg.bind_addr, "RSS feed server listening");
+    Ok(Some((handle, shutdown)))
+}
+
+/// Cancels the RSS feed server and joins it with a grace period.
+async fn drain_rss_server(
+    handle: tokio::task::JoinHandle<Result<()>>,
+    shutdown: CancellationToken,
+) {
+    shutdown.cancel();
+    match tokio::time::timeout(RSS_SHUTDOWN_GRACE, handle).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => tracing::error!(%err, "RSS feed server exited with an error"),
+        Ok(Err(err)) => tracing::error!(%err, "RSS feed server task failed"),
+        Err(_) => tracing::error!("RSS feed server did not drain in time"),
+    }
 }
 
 /// Assembles the concrete dependency graph around the [`JobManager`].

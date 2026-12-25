@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), warn(clippy::cognitive_complexity, clippy::too_many_lines))]
+
 pub mod bot;
 pub mod build_info;
 pub mod config;

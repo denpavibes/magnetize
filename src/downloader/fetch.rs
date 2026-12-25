@@ -18,8 +18,8 @@ use super::names::{content_disposition_filename, sanitize_component, url_basenam
 use super::progress::ProgressContext;
 use super::staging;
 use super::transfer::{
-    current_len, header_value, open_partial, parse_content_range, report_progress, retry_or_fail,
-    send_request, truncate_partial,
+    ContentRange, current_len, header_value, open_partial, parse_content_range, report_progress,
+    retry_or_fail, send_request, truncate_partial,
 };
 use crate::domain::{DiskSpace, DownloadProgress};
 use crate::error::{MagnetizeError, Result};
@@ -70,100 +70,169 @@ pub(super) async fn download_one(client: &Client, params: FetchParams<'_>) -> Re
             header_value(&headers, CONTENT_RANGE).and_then(|raw| parse_content_range(&raw));
         let content_length =
             header_value(&headers, CONTENT_LENGTH).and_then(|raw| raw.parse::<u64>().ok());
-
-        let range_start = content_range.as_ref().and_then(|range| range.start);
-        let range_total = content_range.and_then(|range| range.total);
-        let mut offset = offset;
-        let total: Option<u64> = if status == StatusCode::PARTIAL_CONTENT {
-            // A 206 must start exactly where the `.part` ends. A missing,
-            // malformed, or mismatched Content-Range consumes the one-shot
-            // restart budget (truncate + retry from zero); once exhausted it
-            // is fatal rather than silently appending.
-            if range_start != Some(offset) {
-                if !restart_allowed {
-                    return Err(MagnetizeError::Http(format!(
-                        "Content-Range for '{}' is missing or does not start at offset {offset}",
-                        params.url
-                    )));
+        let step = classify_response(
+            &headers,
+            status,
+            content_range,
+            content_length,
+            offset,
+            restart_allowed,
+            &params,
+        );
+        match step {
+            FetchStep::Stream { offset, total } => {
+                ensure_disk_space(&params, content_length, total, offset).await?;
+                let filename = resolve_filename(&headers, &params);
+                match stream_body(response, &params, offset, total, filename, started).await {
+                    Ok(StreamOutcome::Done(outcome)) => return Ok(outcome),
+                    Ok(StreamOutcome::Retry(err)) => {
+                        retry_or_fail(&params, &mut attempt, err).await?;
+                    }
+                    Err(err) => return Err(err),
                 }
+            }
+            FetchStep::Complete(outcome) => return Ok(outcome),
+            FetchStep::Retryable(err) => retry_or_fail(&params, &mut attempt, err).await?,
+            FetchStep::Restart => {
                 restart_allowed = false;
                 truncate_partial(params.part_path).await?;
-                continue;
             }
-            range_total.or(content_length.map(|len| offset.saturating_add(len)))
-        } else if status == StatusCode::OK {
-            // Defer the truncation to `open_partial` (which truncates when
-            // the offset is zero) so a stale `.part` survives until the disk
-            // guard below has passed.
-            offset = 0;
-            content_length
-        } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            if offset > 0 && range_total == Some(offset) {
-                // The `.part` already holds the whole member: emit the file
-                // boundary tick so the finished file is reflected immediately.
-                report_progress(params.progress_tx, params.progress.boundary_tick(offset));
-                return Ok(FetchOutcome {
-                    filename: resolve_filename(&headers, &params),
-                    bytes: offset,
-                });
-            }
-            if restart_allowed {
-                restart_allowed = false;
-                truncate_partial(params.part_path).await?;
-                continue;
-            }
-            return Err(MagnetizeError::Http(format!(
-                "416 Range Not Satisfiable for '{}' with no restart budget",
-                params.url
-            )));
-        } else if status == StatusCode::REQUEST_TIMEOUT
-            || status == StatusCode::TOO_MANY_REQUESTS
-            || status.is_server_error()
-        {
-            retry_or_fail(
-                &params,
-                &mut attempt,
-                MagnetizeError::Http(format!("'{}' for '{}'", status.as_u16(), params.url)),
-            )
-            .await?;
-            continue;
-        } else if status.is_client_error() || !status.is_success() {
-            return Err(MagnetizeError::Http(format!(
-                "'{}' for '{}' is not retryable",
-                status.as_u16(),
-                params.url
-            )));
-        } else {
-            // Unexpected 2xx (e.g. 204): restart from zero so the stream can
-            // never append past a stale offset.
-            offset = 0;
-            content_length
-        };
-
-        // Pre-flight disk guard, always enforced — even for chunked responses
-        // with no declared size — so the min-free-space floor cannot be
-        // bypassed. The blocking fs4 probe runs off the async executor.
-        let remaining = content_length
-            .or_else(|| total.map(|total| total.saturating_sub(offset)))
-            .unwrap_or(0);
-        let required = remaining.saturating_add(params.min_free_space_bytes);
-        let space = available_space(params.downloads_dir).await?;
-        if required > space.available_bytes {
-            return Err(MagnetizeError::InsufficientDiskSpace {
-                required_bytes: required,
-                available_bytes: space.available_bytes,
-            });
-        }
-
-        let filename = resolve_filename(&headers, &params);
-        match stream_body(response, &params, offset, total, filename, started).await {
-            Ok(StreamOutcome::Done(outcome)) => return Ok(outcome),
-            Ok(StreamOutcome::Retry(err)) => {
-                retry_or_fail(&params, &mut attempt, err).await?;
-            }
-            Err(err) => return Err(err),
+            FetchStep::Fatal(err) => return Err(err),
         }
     }
+}
+
+/// The loop-control decision for one response status, as classified by
+/// [`classify_response`].
+enum FetchStep {
+    /// Stream the response body from the (possibly reset) offset.
+    Stream { offset: u64, total: Option<u64> },
+    /// The `.part` already holds the whole member.
+    Complete(FetchOutcome),
+    /// A retryable status: back off and repeat the request.
+    Retryable(MagnetizeError),
+    /// Consume the one-shot restart budget: truncate and retry from zero.
+    Restart,
+    /// A non-retryable status (or an exhausted restart budget).
+    Fatal(MagnetizeError),
+}
+
+/// Classifies one response status into the [`FetchStep`] the fetch loop must
+/// take, resolving the stream offset and total along the way.
+fn classify_response(
+    headers: &HeaderMap,
+    status: StatusCode,
+    content_range: Option<ContentRange>,
+    content_length: Option<u64>,
+    offset: u64,
+    restart_allowed: bool,
+    params: &FetchParams<'_>,
+) -> FetchStep {
+    let range_start = content_range.and_then(|range| range.start);
+    let range_total = content_range.and_then(|range| range.total);
+    if status == StatusCode::PARTIAL_CONTENT {
+        // A 206 must start exactly where the `.part` ends; a missing,
+        // malformed, or mismatched Content-Range consumes the one-shot
+        // restart budget rather than silently appending.
+        if range_start == Some(offset) {
+            return FetchStep::Stream {
+                offset,
+                total: range_total.or_else(|| content_length.map(|len| offset.saturating_add(len))),
+            };
+        }
+        return restart_step(
+            restart_allowed,
+            format!(
+                "Content-Range for '{}' is missing or does not start at offset {offset}",
+                params.url
+            ),
+        );
+    }
+    if status == StatusCode::OK {
+        // Defer the truncation to `open_partial` (which truncates when
+        // the offset is zero) so a stale `.part` survives until the disk
+        // guard has passed.
+        return FetchStep::Stream {
+            offset: 0,
+            total: content_length,
+        };
+    }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        if offset > 0 && range_total == Some(offset) {
+            // The `.part` already holds the whole member: emit the file
+            // boundary tick so the finished file is reflected immediately.
+            report_progress(params.progress_tx, params.progress.boundary_tick(offset));
+            return FetchStep::Complete(FetchOutcome {
+                filename: resolve_filename(headers, params),
+                bytes: offset,
+            });
+        }
+        return restart_step(
+            restart_allowed,
+            format!(
+                "416 Range Not Satisfiable for '{}' with no restart budget",
+                params.url
+            ),
+        );
+    }
+    if matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+    ) || status.is_server_error()
+    {
+        return FetchStep::Retryable(MagnetizeError::Http(format!(
+            "'{}' for '{}'",
+            status.as_u16(),
+            params.url
+        )));
+    }
+    if status.is_client_error() || !status.is_success() {
+        return FetchStep::Fatal(MagnetizeError::Http(format!(
+            "'{}' for '{}' is not retryable",
+            status.as_u16(),
+            params.url
+        )));
+    }
+    // Unexpected 2xx (e.g. 204): restart from zero so the stream can never
+    // append past a stale offset.
+    FetchStep::Stream {
+        offset: 0,
+        total: content_length,
+    }
+}
+
+/// Consumes the one-shot restart budget: [`FetchStep::Restart`] while a
+/// truncate-and-retry from zero is still allowed, `Fatal` with `reason` once
+/// it is exhausted.
+fn restart_step(restart_allowed: bool, reason: String) -> FetchStep {
+    if restart_allowed {
+        FetchStep::Restart
+    } else {
+        FetchStep::Fatal(MagnetizeError::Http(reason))
+    }
+}
+
+/// Pre-flight disk guard, always enforced — even for chunked responses with
+/// no declared size — so the min-free-space floor cannot be bypassed. The
+/// blocking fs4 probe runs off the async executor.
+async fn ensure_disk_space(
+    params: &FetchParams<'_>,
+    content_length: Option<u64>,
+    total: Option<u64>,
+    offset: u64,
+) -> Result<()> {
+    let remaining = content_length
+        .or_else(|| total.map(|total| total.saturating_sub(offset)))
+        .unwrap_or(0);
+    let required = remaining.saturating_add(params.min_free_space_bytes);
+    let space = available_space(params.downloads_dir).await?;
+    if required > space.available_bytes {
+        return Err(MagnetizeError::InsufficientDiskSpace {
+            required_bytes: required,
+            available_bytes: space.available_bytes,
+        });
+    }
+    Ok(())
 }
 
 /// Outcome of streaming a response body into the `.part` file.

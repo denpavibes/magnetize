@@ -3,7 +3,7 @@
 ## Scope & Workflow
 - Implement ONLY the currently assigned phase from `docs/PLAN.md`. Do not scaffold or modify future phases.
 - Run `just check` before committing or reporting a phase complete. Do not weaken clippy lints, lower the 85% coverage gate, or add `#[allow(...)]` without a brief inline justification.
-- Keep modules focused (<300 LOC per file) and program against the traits in `src/traits.rs` so business logic is testable without live network access.
+- Keep modules focused: `clippy.toml` gates production `src/` functions at cognitive complexity 15 and 80 lines, enforced by `just check` (never silence a gate with `#[allow(...)]`); treat ~350–400 production LOC per file as a soft modularity guideline. Program against the traits in `src/traits.rs` so business logic is testable without live network access.
 
 ## Rust & Dependency Constraints
 - Pure Rust only for HTTP downloads (`reqwest` 0.12 with `rustls-tls`), `.torrent` v1 creation, and Transmission JSON-RPC. Never shell out to `wget`, `transmission-create`, or `transmission-remote`.

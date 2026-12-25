@@ -4,7 +4,7 @@
 //! transition is guarded by the worker's run generation, so a stale worker
 //! (paused, resumed, or deleted underneath it) can never clobber newer state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -17,10 +17,11 @@ use crate::error::MagnetizeError;
 /// Progress messages buffered between the downloader and the job table.
 const PROGRESS_BUFFER: usize = 64;
 
-/// A failed `hash_and_seed` handoff: the error plus the artifact and hash the
-/// run had already created (each `Some` once the step that produces it has
-/// succeeded), so the deleted-job cleanup knows exactly what to undo.
-type SeedFailure = (MagnetizeError, Option<TorrentArtifact>, Option<String>);
+/// A failed `hash_and_seed` handoff: the error (boxed — `MagnetizeError` is
+/// a large enum) plus the artifact and hash the run had already created (each
+/// `Some` once the step that produces it has succeeded), so the deleted-job
+/// cleanup knows exactly what to undo.
+type SeedFailure = (Box<MagnetizeError>, Option<TorrentArtifact>, Option<String>);
 
 /// Worker entrypoint for one run: waits for a concurrency slot (racing the
 /// run's own token so cancelling a queued job exits immediately), executes
@@ -95,23 +96,7 @@ async fn execute(manager: JobManager, job_id: JobId, generation: u64, token: Can
             hash_and_seed(manager, job_id, generation, payload, &job.urls, output_name).await
         }
         Err(MagnetizeError::Cancelled) => {
-            // Deleted jobs stay deleted and resumed jobs keep their new
-            // generation; only a still-current worker settles into `Paused`.
-            if manager
-                .settle_phase(job_id, generation, JobPhase::Paused)
-                .await
-                .is_some()
-            {
-                if let Err(err) = manager.persist().await {
-                    tracing::warn!(%err, job_id = %job_id, "failed to persist paused job");
-                }
-            } else if manager.get_job(job_id).await.is_none() {
-                // Permanently deleted while downloading: `download_job`
-                // already closed its file handles, so this worker owns the
-                // staging cleanup that keeps `.part` files from leaking. A
-                // resumed job (record still present) keeps its parts.
-                manager.cleanup_staging_for(&job.urls, output_name).await;
-            }
+            settle_cancelled(&manager, job_id, generation, &job.urls, output_name).await;
         }
         Err(err) => {
             fail(&manager, job_id, generation, err.to_string()).await;
@@ -122,6 +107,35 @@ async fn execute(manager: JobManager, job_id: JobId, generation: u64, token: Can
                 manager.cleanup_staging_for(&job.urls, output_name).await;
             }
         }
+    }
+}
+
+/// The `Cancelled` settlement: a still-current worker settles into `Paused`,
+/// while a job permanently deleted underneath it leaves this worker owning
+/// the staging cleanup that keeps `.part` files from leaking.
+async fn settle_cancelled(
+    manager: &JobManager,
+    job_id: JobId,
+    generation: u64,
+    urls: &[String],
+    output_name: Option<&str>,
+) {
+    // Deleted jobs stay deleted and resumed jobs keep their new
+    // generation; only a still-current worker settles into `Paused`.
+    if manager
+        .settle_phase(job_id, generation, JobPhase::Paused)
+        .await
+        .is_some()
+    {
+        if let Err(err) = manager.persist().await {
+            tracing::warn!(%err, job_id = %job_id, "failed to persist paused job");
+        }
+    } else if manager.get_job(job_id).await.is_none() {
+        // Permanently deleted while downloading: `download_job`
+        // already closed its file handles, so this worker owns the
+        // staging cleanup. A resumed job (record still present) keeps
+        // its parts.
+        manager.cleanup_staging_for(urls, output_name).await;
     }
 }
 
@@ -151,71 +165,11 @@ async fn hash_and_seed(
         return;
     }
 
-    let seeded: Result<(TorrentArtifact, String), SeedFailure> = async {
-        let built = manager
-            .builder
-            .build(
-                &payload,
-                &manager.paths.torrents_dir,
-                manager.download.piece_size_kib,
-                manager.public_ip.as_deref(),
-                manager.peer_port,
-            )
-            .await;
-        let artifact = match built {
-            Ok(artifact) => artifact,
-            Err(err) => return Err((err, None, None)),
-        };
-        // The job may have been deleted or resumed while the builder ran:
-        // bail before `add_torrent` so neither the daemon nor `torrents_dir`
-        // keeps an orphan (a stale `mark_failed` is a no-op — the run entry
-        // is gone or carries a newer generation).
-        if !manager.is_current_run(job_id, generation).await {
-            return Err((MagnetizeError::Cancelled, Some(artifact), None));
-        }
-        let torrent_path = artifact.torrent_path.clone();
-        let bytes = match tokio::fs::read(&torrent_path).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                return Err((MagnetizeError::io(&torrent_path, err), Some(artifact), None));
-            }
-        };
-        let hash = match manager
-            .engine
-            .add_torrent(&bytes, &manager.paths.downloads_dir)
-            .await
-        {
-            Ok(hash) => hash,
-            Err(err) => return Err((err, Some(artifact), None)),
-        };
-        if let Err(err) = manager.engine.verify_torrent(&hash).await {
-            return Err((err, Some(artifact), Some(hash)));
-        }
-        Ok((artifact, hash))
-    }
-    .await;
+    let seeded = seed_payload(manager.clone(), job_id, generation, &payload).await;
 
     match seeded {
         Ok((artifact, hash)) => {
-            match manager.mark_seeded(job_id, generation, &artifact).await {
-                Some(record) => {
-                    if let Err(err) = manager.persist().await {
-                        tracing::warn!(%err, job_id = %job_id, "failed to persist seeded job");
-                    }
-                    manager
-                        .notify(Notification::TorrentReady {
-                            job_id,
-                            name: record.name.clone(),
-                            magnet_link: artifact.magnet_link.clone(),
-                            torrent_path: artifact.torrent_path.clone(),
-                        })
-                        .await;
-                }
-                // Deleted mid-hash (the race the pre-add guard can miss):
-                // best-effort cleanup so no torrent or `.torrent` file
-                // survives the job.
-                None => orphan_cleanup(&manager, &hash, &artifact).await,
-            }
+            announce_seeded(&manager, job_id, generation, &artifact, &hash).await
         }
         // A failed handoff: settle the record first (a no-op when the run is
         // stale), then — only when the job was deleted underneath — undo
@@ -236,6 +190,90 @@ async fn hash_and_seed(
             }
         }
     }
+}
+
+/// The successful handoff: mark the job `Seeding`, persist it, and announce
+/// the torrent. A job deleted mid-hash (the race the pre-add guard can miss)
+/// gets best-effort cleanup so no torrent or `.torrent` file survives it.
+async fn announce_seeded(
+    manager: &JobManager,
+    job_id: JobId,
+    generation: u64,
+    artifact: &TorrentArtifact,
+    hash: &str,
+) {
+    match manager.mark_seeded(job_id, generation, artifact).await {
+        Some(record) => {
+            if let Err(err) = manager.persist().await {
+                tracing::warn!(%err, job_id = %job_id, "failed to persist seeded job");
+            }
+            manager
+                .notify(Notification::TorrentReady {
+                    job_id,
+                    name: record.name.clone(),
+                    magnet_link: artifact.magnet_link.clone(),
+                    torrent_path: artifact.torrent_path.clone(),
+                })
+                .await;
+        }
+        None => orphan_cleanup(manager, hash, artifact).await,
+    }
+}
+
+/// Builds the `.torrent`, adds it to the daemon, and verifies it. A failed
+/// handoff returns the error plus the artifact and hash the run had already
+/// created (see [`SeedFailure`]), so the deleted-job cleanup knows exactly
+/// what to undo.
+async fn seed_payload(
+    manager: JobManager,
+    job_id: JobId,
+    generation: u64,
+    payload: &Path,
+) -> std::result::Result<(TorrentArtifact, String), SeedFailure> {
+    let built = manager
+        .builder
+        .build(
+            payload,
+            &manager.paths.torrents_dir,
+            manager.download.piece_size_kib,
+            manager.public_ip.as_deref(),
+            manager.peer_port,
+        )
+        .await;
+    let artifact = match built {
+        Ok(artifact) => artifact,
+        Err(err) => return Err((Box::new(err), None, None)),
+    };
+    // The job may have been deleted or resumed while the builder ran:
+    // bail before `add_torrent` so neither the daemon nor `torrents_dir`
+    // keeps an orphan (a stale `mark_failed` is a no-op — the run entry
+    // is gone or carries a newer generation).
+    if !manager.is_current_run(job_id, generation).await {
+        return Err((Box::new(MagnetizeError::Cancelled), Some(artifact), None));
+    }
+    let torrent_path = artifact.torrent_path.clone();
+    let bytes = match tokio::fs::read(&torrent_path).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Err((
+                Box::new(MagnetizeError::io(&torrent_path, err)),
+                Some(artifact),
+                None,
+            ));
+        }
+    };
+    let hash = match manager
+        .engine
+        .add_torrent(&bytes, &manager.paths.downloads_dir)
+        .await
+    {
+        Ok(hash) => hash,
+        Err(err) => return Err((Box::new(err), Some(artifact), None)),
+    };
+    if let Err(err) = manager.engine.verify_torrent(&hash).await {
+        return Err((Box::new(err), Some(artifact), Some(hash)));
+    }
+    Ok((artifact, hash))
 }
 
 async fn fail(manager: &JobManager, job_id: JobId, generation: u64, reason: String) {

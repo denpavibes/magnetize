@@ -36,9 +36,9 @@ const NOTIFY_FOOTER_RESERVE: usize = 32;
 /// The command-overview body: commands, button legend, and the cancel/delete
 /// note (the versioned banner is prepended by [`help_text`]).
 const HELP_BODY: &str = concat!(
-    "/add &lt;url&gt;… [-o NAME] [--output NAME] [-p] — queue downloads\n",
-    "Quote names with spaces: -o \"My Model\" (—output / –output work too)\n",
-    "-p / --paused (—paused / –paused) queues without downloading yet\n",
+    "/add &lt;url&gt;… [-o NAME] [-p] — queue downloads\n",
+    "-o / --output (—output / –output): custom name, e.g. -o \"My Model\"\n",
+    "-p / --paused (—paused / –paused): queue without downloading yet\n",
     "/status — disk space, Transmission, and all jobs\n",
     "/feed — your personal authenticated RSS feed URL\n",
     "/version — version, build date, uptime, and RSS status\n",

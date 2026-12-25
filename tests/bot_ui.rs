@@ -653,10 +653,14 @@ fn help_text_heads_the_version_banner_and_lists_version() {
     assert!(text.contains("/version"), "{text}");
     assert!(text.contains("/feed"), "{text}");
     assert!(text.contains("/status"), "{text}");
-    // Phase 14: the paused flags are documented, the dropped `name=` form
-    // is gone, and the banner pins the release.
-    assert!(text.contains("[-p]"), "{text}");
-    assert!(text.contains("--paused"), "{text}");
+    // Phase 14: the unified `/add` flags are documented line by line, the
+    // dropped `name=` form is gone, and the banner pins the release.
+    assert!(
+        text.contains("/add &lt;url&gt;… [-o NAME] [-p] — queue downloads"),
+        "{text}"
+    );
+    assert!(text.contains("-o / --output (—output / –output)"), "{text}");
+    assert!(text.contains("-p / --paused (—paused / –paused)"), "{text}");
     assert!(text.contains("magnetize v0.2.2"), "{text}");
     assert!(!text.contains("name="), "{text}");
     // Only the header's `<b>` pair and `<code>`-free body stay balanced.
