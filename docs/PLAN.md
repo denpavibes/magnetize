@@ -95,7 +95,7 @@ retry_attempts = 5
 - Split pre-seeding `[Cancel]` (`c:`, `cc:`, `cx:`) from seeding `[Delete]` (`d:`, `dt:`, `da:`, `dx:`) with atomic `JobManager::cancel_pre_seeding` guard, wired live `TorrentStatus` `Speed` and `Ratio` into cards and `/status`, and fixed `Dockerfile` stub-binary caching with a build-time `--config` guard. Released as `v0.1.1`.
 
 ### Phase 9 & 9.1 — Multi-File Progress, Quote/Name Parser & Human Disk Errors (`v0.1.2`) `[DONE]`
-- Updated pre-seeding Cancel buttons to `❌ Cancel` / `❌ Confirm Cancel`, added quote-aware `/add` parser (`name=`, `-o`, `--output`, `—output`, `–output`, ASCII/curly quotes), removed `Verify:` and switched seeding cards to `Size:`, accumulated monotonic multi-file `downloaded_bytes`, persisted `artifact.total_size` in `mark_seeded`, and formatted `InsufficientDiskSpace` in human-readable units with `(short by ...)` disambiguation. Released as `v0.1.2`.
+- Updated pre-seeding Cancel buttons to `❌ Cancel` / `❌ Confirm Cancel`, added quote-aware `/add` parser, removed `Verify:` and switched seeding cards to `Size:`, accumulated monotonic multi-file `downloaded_bytes`, persisted `artifact.total_size` in `mark_seeded`, and formatted `InsufficientDiskSpace` in human-readable units with `(short by ...)` disambiguation. Released as `v0.1.2`.
 
 ### Phase 10 — Interpolated Progress Bar & Live Download Speed (`v0.1.3`) `[DONE]`
 - Extended in-memory `DownloadProgress` with per-file bundle telemetry (`completed_files`, `total_files`, `current_file_bytes`, `current_file_total`) while keeping `JobRecord` and `state.json` schema unchanged.
@@ -108,11 +108,45 @@ retry_attempts = 5
 - Added Telegram `/feed` command with HTML-escaped per-user URL, wired concurrent RSS server startup/shutdown into `src/main.rs` with unspecified-bind warning, added clean-EOF short-read guard in `src/downloader/fetch.rs`, and documented SSH-tunnel / Nginx / Docker deployment. Released as `v0.2.0`.
 
 ### Phase 13 — Version Reporting (`/version` + `/help` Banner) & `--generate-secret` CLI (`v0.2.1`) `[DONE]`
-- Added a pure-Rust `build.rs` (UTC `MAGNETIZE_BUILD_DATE` from `SOURCE_DATE_EPOCH` or the system clock via Howard Hinnant's civil-from-days, zero build-dependencies) plus `src/build_info.rs` exposing `VERSION`, `BUILD_DATE`, and `format_uptime`, and a `getrandom`-backed `generate_secret()` in `src/rss/auth.rs`.
-- Enabled `--version` and a `--generate-secret` CLI flag handled before tracing init and any config load; added a whitelist-guarded `/version` command (version banner, build stamp, uptime, RSS status) rendered by `ui::version_text`, headed the `/help` banner with `🧲 magnetize v{VERSION}`, extracted command handlers into `src/bot/commands.rs`, extended the Dockerfile stub-cache purge and build-time guard, and documented both in the README and example config. Released as `v0.2.1`.
+- Added pure-Rust UTC `build.rs` and `src/build_info.rs`, OS CSPRNG `generate_secret()` (`getrandom`), `--generate-secret` and `--version` CLI flags, extracted `src/bot/commands.rs`, added `/version` command and `🧲 magnetize v{VERSION}` `/help` banner. Released as `v0.2.1`.
 
 ---
 
 ## Active / Upcoming Phase
 
-*No phase scheduled yet — the next milestone will be added here.*
+### Phase 14 — Paused Enqueue (`-p` / `--paused`) & Unified `/add` Flags (`v0.2.2`) `[NEXT]`
+
+**Goal:** Allow adding jobs directly in `JobPhase::Paused` (without starting downloads or running disk-space checks until manually resumed from the job card) and unify `/add` syntax around `-o`/`--output` and bare `-p`/`--paused` flags.
+
+1. **Unified `/add` Flag Parser (`src/bot/parser.rs`):**
+   - Add `pub paused: bool` (default `false`) to the parsed `/add` command struct.
+   - Accept bare pause flags ONLY (in any position relative to URLs and output flags):
+     - `-p`
+     - `--paused`
+     - Telegram auto-typography variants: `—paused` (U+2014 em-dash) and `–paused` (U+2013 en-dash)
+   - Do NOT accept value forms (`paused=true`, `--paused=true`, `—paused=true`, `-p=true`, etc.): reject value-attached pause flags with a clear usage error, and reject duplicate pause flags (e.g., `-p --paused`, `-p -p`) cleanly.
+   - Remove `name=<value>` support completely for consistency, keeping only `-o <value>`, `-o=<value>`, `--output <value>`, `--output=<value>`, `—output <value>`, `—output=<value>`, `–output <value>`, and `–output=<value>` (preserving existing ASCII and curly quote-aware tokenization and mid-token apostrophe URL safety).
+
+2. **Paused Enqueue in `JobManager` (`src/manager.rs`, `src/manager/transitions.rs`, `src/bot/commands.rs`):**
+   - Keep `JobRecord` and `state.json` schema completely unchanged.
+   - Add `pub async fn enqueue_paused(&self, urls: Vec<String>, output_name: Option<String>) -> Result<JobRecord>` (or `enqueue_with_pause(..., paused: bool)` with `enqueue` delegating `paused = false` so existing callers remain clean and minimal).
+   - When `paused == true`:
+     - Run identical URL and `output_name` validation and duplicate/name checks.
+     - Persist the new `JobRecord` in `JobPhase::Paused` (`info_hash: None`, `downloaded_bytes: 0`, `total_bytes: None`).
+     - Do NOT spawn a worker (zero HTTP requests and zero disk-space pre-flight checks).
+   - Wire `parsed.paused` in `src/bot/commands.rs` so `/add -p <url>` returns the standard job card showing `Phase: paused` with `[▶ Resume]`, `[🔄 Refresh]`, and `[❌ Cancel]`.
+   - Ensure `recover()` leaves pre-seeding `Paused` jobs paused across restarts, `resume()` starts a never-started paused job cleanly (`Paused -> Queued`), and `cancel_pre_seeding()` / `delete()` removes a never-started paused job cleanly even when no staging directory exists.
+
+3. **UI Hygiene, `Dockerfile` Guard & Docs (`src/bot/ui.rs`, `src/bot/ui/lines.rs`, `Dockerfile`, `README.md`, `Cargo.toml`):**
+   - Update `HELP_BODY` in `src/bot/ui.rs` to remove `name=` and document `-o`/`--output` and `-p`/`--paused`.
+   - Replace/remove the uncovered `percent` helper in `src/bot/ui.rs` (Phase 13 QA Minor #1) with `progress::percentage` so `src/bot/ui.rs` gains LOC headroom well below 300 and hits 100% line coverage.
+   - Update `Dockerfile` build-time `--version` check from hardcoded `0\.2\.1` to a version-agnostic check (`^magnetize [0-9]+\.[0-9]+\.[0-9]+`) so version bumps never break Docker builds, and avoid copying `build.rs` into the stub dependency-cache layer (Phase 13 QA Minor #4).
+   - Update `README.md` `/add` examples (removing `name=`, documenting `-p` / `--paused` / `—paused`).
+   - Bump `Cargo.toml` `package.version` from `"0.2.1"` to `"0.2.2"` and update `Cargo.lock` (zero dependency changes). Ensure trailing LF newlines on all modified files.
+
+4. **Acceptance & Tests:**
+   - `tests/bot.rs` & `src/bot/parser.rs`: `-p`, `--paused`, `—paused`, `–paused` in any flag position combined with `-o`/`--output` (quoted/unquoted), duplicate pause flag rejection, value-form rejection (`--paused=true`, `—paused=true`, `-p=true`, `paused=true`), `name=Foo` rejection, end-to-end `/add -p <url>` returning `Phase: paused` card with `[▶ Resume]` / `[🔄 Refresh]` / `[❌ Cancel]` without invoking `Downloader`, and resuming/cancelling a never-started paused job.
+   - `tests/manager.rs`: `enqueue_paused` persists `JobPhase::Paused` without calling `Downloader::download_job` or `check_disk_space`; `recover()` preserves pre-seeding `Paused` jobs; `resume()` transitions never-started paused job to `Queued` and completes end-to-end; `cancel_pre_seeding()` / `delete()` cleanly removes a never-started paused job with no staging directory.
+   - `tests/bot_ui.rs`: `help_text` reflects `-p`/`--paused`, omits `name=`, and displays `v0.2.2`.
+   - `tests/cli.rs`: `--version` matches `0.2.2`.
+   - Gates: `just check` green (`>= 85%` line coverage), `cargo build --release --locked` + `--help`/`--version`/`--generate-secret` guards, live daemon smoke test with zero orphan daemons, `cargo tree` free of `openssl-sys`/`native-tls`, and all `src/` files strictly `< 300 LOC`.
