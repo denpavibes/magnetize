@@ -526,6 +526,7 @@ async fn add_warns_on_repeated_and_value_attached_paused_flags() {
         "/add —paused -p https://a.test/x",
         "/add -p=true https://a.test/x",
         "/add --paused=yes https://a.test/x",
+        "/add –paused=true https://a.test/x",
         "/add paused=yes https://a.test/x",
     ] {
         let response = bot.on_message(OWNER, text).await;
@@ -536,6 +537,52 @@ async fn add_warns_on_repeated_and_value_attached_paused_flags() {
     }
     // Nothing was queued.
     assert!(h.manager.list_jobs().await.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_removes_a_never_started_paused_job_end_to_end() {
+    // A never-started paused job has no worker to unwind: the `cc:`
+    // confirmation must purge staging itself and confirm immediately.
+    let downloader = Arc::new(ScriptedDownloader::new(
+        vec![Outcome::CancelGate],
+        Some(DiskSpace {
+            available_bytes: 10 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+        }),
+    ));
+    let h = Harness::build_with_downloader(downloader.clone());
+    let bot = core(&h);
+
+    let queued = bot
+        .on_message(OWNER, "/add -p https://a.test/sleeper")
+        .await;
+    assert!(matches!(queued, BotResponse::Send { .. }));
+    let job = h.manager.list_jobs().await.into_iter().next().expect("job");
+    let id = hex(job.id);
+
+    // Step 1: `c` prompts with the two-button confirm keyboard.
+    let prompt = bot.on_callback(OWNER, &format!("c:{id}")).await;
+    let BotResponse::Send { text, keyboard } = prompt else {
+        panic!("expected Send, got {prompt:?}");
+    };
+    assert!(text.contains("Cancel <b>sleeper</b>?"));
+    assert_eq!(
+        payloads(&keyboard.expect("prompt carries a keyboard")),
+        [format!("cc:{id}"), format!("cx:{id}")]
+    );
+
+    // Step 2: `cc` removes the never-started job and confirms at once.
+    let cancelled = bot.on_callback(OWNER, &format!("cc:{id}")).await;
+    let BotResponse::Send { text, keyboard } = cancelled else {
+        panic!("expected Send, got {cancelled:?}");
+    };
+    assert!(text.contains("Cancelled <b>sleeper</b>"));
+    assert!(text.contains("staged files removed"));
+    assert!(keyboard.is_none());
+    assert!(h.manager.list_jobs().await.is_empty());
+    // The synchronous purge already ran, and no pipeline was ever spawned.
+    assert_eq!(downloader.cleanup_calls().len(), 1);
+    assert!(h.engine.calls().is_empty());
 }
 
 #[tokio::test]

@@ -256,6 +256,17 @@ fn zero_total_pre_seeding_never_divides_by_zero() {
 }
 
 #[test]
+fn multi_url_pre_seeding_status_shows_the_done_over_total_segment() {
+    // The `progress_segment` path: a multi-URL never-started job with a
+    // known total renders `done / total (pct%)` from the persisted
+    // counters when no live telemetry exists.
+    let mut bundle = job(JobPhase::Downloading);
+    bundle.urls.push("https://a.test/second.gguf".to_owned());
+    let text = status_text(&snapshot(vec![bundle]));
+    assert!(text.contains("512 B / 1.0 KB (50%)"), "{text}");
+}
+
+#[test]
 fn progress_bar_edges_match_the_rendering_rules() {
     assert_eq!(progress_bar(0.0, BAR_WIDTH), "▱".repeat(BAR_WIDTH));
     assert_eq!(progress_bar(0.3, BAR_WIDTH), "▰▰▰▱▱▱▱▱▱▱");

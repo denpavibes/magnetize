@@ -153,24 +153,23 @@ impl JobManager {
         urls: Vec<String>,
         output_name: Option<String>,
     ) -> Result<JobRecord> {
-        self.enqueue_with(urls, output_name, false).await
+        self.enqueue_with(urls, output_name, JobPhase::Queued).await
     }
 
-    /// Like [`enqueue`](Self::enqueue), but the job lands in `Paused` with no
-    /// worker spawned: no HTTP requests or disk pre-flight until it is resumed.
+    /// Like [`enqueue`](Self::enqueue), but the job lands in `Paused`, unspawned.
     pub async fn enqueue_paused(
         &self,
         urls: Vec<String>,
         output_name: Option<String>,
     ) -> Result<JobRecord> {
-        self.enqueue_with(urls, output_name, true).await
+        self.enqueue_with(urls, output_name, JobPhase::Paused).await
     }
 
     async fn enqueue_with(
         &self,
         urls: Vec<String>,
         output_name: Option<String>,
-        paused: bool,
+        phase: JobPhase,
     ) -> Result<JobRecord> {
         validate_urls(&urls)?;
         let id = Uuid::new_v4();
@@ -183,11 +182,7 @@ impl JobManager {
             id,
             name,
             urls,
-            phase: if paused {
-                JobPhase::Paused
-            } else {
-                JobPhase::Queued
-            },
+            phase,
             downloaded_bytes: 0,
             total_bytes: None,
             info_hash: None,
@@ -197,6 +192,14 @@ impl JobManager {
             created_at: now,
             updated_at: now,
         };
+        // The run is registered before the record becomes visible in
+        // `table.jobs` and before `persist().await` yields, so a concurrent
+        // reader never sees the job without its run; a `Paused` enqueue
+        // registers no run and spawns no worker.
+        let mut run = None;
+        if phase == JobPhase::Queued {
+            run = Some(self.register_run(id).await);
+        }
         self.table.write().await.jobs.insert(id, record.clone());
         if let Err(err) = self.persist().await {
             let mut table = self.table.write().await;
@@ -204,8 +207,7 @@ impl JobManager {
             table.runs.remove(&id);
             return Err(err);
         }
-        if !paused {
-            let (generation, token) = self.register_run(id).await;
+        if let Some((generation, token)) = run {
             tokio::spawn(pipeline::run(self.clone(), id, generation, token));
         }
         Ok(record)
@@ -237,8 +239,7 @@ impl JobManager {
     /// runtime, since `statvfs` blocks).
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         // One scoped read: the sorted jobs and the live telemetry share a
-        // single consistent snapshot, and the guard drops before the engine
-        // round-trip below.
+        // consistent snapshot, and the guard drops before the engine round-trip.
         let (jobs, progress) = {
             let table = self.table.read().await;
             let mut jobs: Vec<JobRecord> = table.jobs.values().cloned().collect();
@@ -277,8 +278,7 @@ impl JobManager {
     // ---- crate-internal helpers shared with `pipeline` and `controls` ----
 
     /// Snapshots the whole job table (sorted by creation time) and saves it.
-    /// Serialized by `persist_lock` so concurrent saves can never land
-    /// out of order and resurrect a deleted record in `state.json`.
+    /// Serialized by `persist_lock` so a late save cannot resurrect a deleted record.
     pub(crate) async fn persist(&self) -> Result<()> {
         let _guard = self.persist_lock.lock().await;
         let jobs = {
